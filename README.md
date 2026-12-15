@@ -100,7 +100,7 @@ On the gateway:
 It should look like this (with your own categories), with `Applied : yes` and the watcher running:
 
 ```
-Version     : 1.3.1
+Version     : 1.3.2
 Categories  : ADS_PRO BOTNETS COUNTERFEIT_BRANDS CRYPTOCURRENCY
               CRYPTOMINING DECEPTIVE_ADS GAMBLING HACKING MALWARE
               PHISHING SPYWARE
@@ -135,7 +135,7 @@ ssh -t root@192.168.1.1 /data/unifi-blocklist/blocklist.sh menu
 
 - Use the arrow keys and Enter to open a group, or press its number (`0` for the tenth group).
 - Press Space to switch a category on or off, then Enter to confirm.
-- Choose **Apply now** to download the lists and activate them. This takes from a few seconds to a minute. DNS then pauses while the filter loads the new lists: about 10–20 seconds for 1.3 million domains, less for smaller lists.
+- Choose **Apply now** to download the lists and activate them. Large selections can take several minutes. DNS then pauses while the filter loads the new lists: about 10–20 seconds for 1.3 million domains, less for smaller lists.
 
 The same can be done without the menu:
 
@@ -180,6 +180,7 @@ The full mapping of categories to lists is in [`categories.list`](categories.lis
 | See all commands | `/data/unifi-blocklist/blocklist.sh help` (or run it without a command) |
 | Update the lists now | `systemctl start unifi-blocklist-update` (otherwise every 12 hours) |
 | See which version is installed | `/data/unifi-blocklist/blocklist.sh version` (also shown by `status` and the menu) |
+| Check the latest version and read release notes | `/data/unifi-blocklist/blocklist.sh check-update` or **U** in the menu |
 | Update this project | `/data/unifi-blocklist/blocklist.sh upgrade` (see [Updating](#updating)) |
 | Add your own list URLs | Edit `LIST_URLS` in `/data/unifi-blocklist/blocklist.conf` |
 | Keep UniFi's own Ad Block list | Set `REPLACE_UNIFI_ADBLOCK=0` in `/data/unifi-blocklist/blocklist.conf` and run `systemctl start unifi-blocklist-update`. The chosen Ad Block level then goes into the block list, next to UniFi's list. |
@@ -220,19 +221,28 @@ Result      : blocked by the list entries above
 
 ## Updating
 
-**How you find out.** Each time the lists are updated, the script also asks GitHub for the newest release of this project. That happens 5 minutes after the gateway starts, every 12 hours after that, and whenever you run an update yourself (menu **Apply**, `blocklist.sh update`). A new release is therefore noticed within about half a day. If it's newer than what's installed, `status` and the menu show:
+**Check before upgrading.** Choose **U** in the menu or run the command below. It compares the installed version with the latest stable GitHub release and displays the release notes. It never installs software or reloads DNS.
+
+```sh
+/data/unifi-blocklist/blocklist.sh check-update
+```
+
+**Automatic notices.** The scheduled list refresh checks for a release about every 12 hours. If it detects a newer version, running `/data/unifi-blocklist/blocklist.sh` without arguments shows the saved notice alongside help. The menu and `status` also show it. For example, a future update might look like this.
 
 ```
-Version     : 1.3.0 (update available: 1.3.1, run: blocklist.sh upgrade)
+New release v1.3.3 available. Run /data/unifi-blocklist/blocklist.sh upgrade
+See what changed: /data/unifi-blocklist/blocklist.sh check-update
 ```
 
-The same line is written to the log (`grep unifi-blocklist /var/log/messages`). Nothing is installed automatically.
+Set `UPDATE_CHECK=0` to disable scheduled checks. You can still check manually.
 
 **How to update.** Run:
 
 ```sh
 /data/unifi-blocklist/blocklist.sh upgrade
 ```
+
+The terminal shows download progress and then the elapsed time, current feed and processing stage. Once the systemd refresh starts you can disconnect and check `status` and `feeds` later.
 
 It installs the newest release and keeps your settings, categories and custom domains. If you're already up to date it says so; `upgrade --force` reinstalls anyway. Versions before 1.1.0 don't have this command: run the install command from step 5 once instead.
 

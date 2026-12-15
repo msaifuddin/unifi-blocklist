@@ -10,7 +10,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.1"
+VERSION="1.3.2"
 REPO="msaifuddin/unifi-blocklist"
 
 BASE_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -99,19 +99,45 @@ check_for_update() {
 # One-line notice if a newer release was seen, empty otherwise.
 update_notice() {
   local latest
-  latest="$(cat "$LATEST" 2>/dev/null)"
-  [ -n "$latest" ] && version_gt "$latest" "$VERSION" && echo "update available: $latest, run: blocklist.sh upgrade"
+  latest="$(cat "$LATEST" 2>/dev/null)" || return 0
+  if [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_gt "$latest" "$VERSION"; then
+    echo "New release v$latest available. Run $BASE_DIR/blocklist.sh upgrade"
+  fi
+}
+
+# Explicit check works even when scheduled checks are disabled. The tag's
+# plain text notes need no JSON parser on the gateway.
+cmd_check_update() {
+  local tag notes
+  echo "Installed: v$VERSION"
+  echo "Checking GitHub for the latest stable release..."
+  tag="$(latest_release)" || { echo "Could not check GitHub. Try again later."; return 1; }
+  mkdir -p "$STATE_DIR" && echo "${tag#v}" > "$LATEST"
+  echo "Latest:    $tag"
+  if version_gt "${tag#v}" "$VERSION"; then
+    echo "New release available. Run $BASE_DIR/blocklist.sh upgrade"
+  else
+    echo "No newer stable release available."
+  fi
+  echo
+  echo "Release notes: https://github.com/$REPO/releases/tag/$tag"
+  if notes="$(curl -fsS --max-time 15 "https://raw.githubusercontent.com/$REPO/$tag/RELEASE.md" 2>/dev/null)" && [ -n "$notes" ]; then
+    printf '%s\n' "$notes" | LC_ALL=C tr -d '\000-\010\013-\037\177'
+  else
+    echo "Open the link above to read the release notes."
+  fi
 }
 
 # Reinstall from the newest release; the installer keeps settings and state.
 cmd_upgrade() {
   local tag
   tag="$(latest_release)" || { echo "Could not find the latest release on GitHub."; return 1; }
-  echo "Installed: $VERSION, latest release: ${tag#v}"
+  echo "Installed: v$VERSION, latest release: $tag"
   if ! version_gt "${tag#v}" "$VERSION" && [ "${1:-}" != "--force" ]; then
     echo "Already up to date (use 'upgrade --force' to reinstall)."
     return 0
   fi
+  echo "Downloading the $tag installer..."
   curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag}/install.sh" | TAG="$tag" bash
 }
 
@@ -241,17 +267,22 @@ with_lock() {
 
 # Download the sources of the enabled categories (+ LIST_URLS), merge, apply.
 cmd_update() {
-  local tmp id url ad_ids="" lists=0 files=() ad_files=() srcs=()
+  local tmp id url ad_ids="" lists=0 files=() ad_files=() srcs=() total ids
+  local reporting=1
+  update_stage "Checking release and selected feeds"
   mkdir -p "$CACHE_DIR"
   check_for_update
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
   # The Ad Block level goes into UniFi's Ad Block list instead of the block list.
   replacing_adblock && ad_ids=" $(enabled_sources ads | paste -sd' ') "
-  for id in $(enabled_sources); do
+  ids="$(enabled_sources)"
+  total=$(( $(echo "$ids" | wc -w) + ${#LIST_URLS[@]} ))
+  for id in $ids; do
     url="$(source_url "$id")"
     [ -n "$url" ] || { log "WARNING: unknown source $id in catalog"; continue; }
     lists=$((lists + 1))
+    update_stage "Feed $lists/$total  $id"
     if ! fetch_source "$id" "$url" "$tmp"; then
       log "ERROR: no copy of $id available, skipping it"
     elif [[ "$ad_ids" == *" $id "* ]]; then
@@ -264,6 +295,7 @@ cmd_update() {
     # Cache by URL, so reordering or replacing URLs never mixes up their copies.
     id="$(extra_id "$url")"
     lists=$((lists + 1))
+    update_stage "Feed $lists/$total  $id"
     if fetch_source "$id" "$url" "$tmp"; then files+=("$CACHE_DIR/$id"); srcs+=("$id|$url"); else log "ERROR: no copy of $url available, skipping it"; fi
   done
   if [ "$lists" -gt 0 ] && [ $((${#files[@]} + ${#ad_files[@]})) -eq 0 ]; then
@@ -271,6 +303,7 @@ cmd_update() {
     return 1
   fi
   [ -f "$CUSTOM_BLOCK_FILE" ] && normalise < "$CUSTOM_BLOCK_FILE" > "$tmp/custom" && files+=("$tmp/custom") && srcs+=("custom")
+  update_stage "Merging and checking lists"
   with_lock merge_and_apply
 }
 
@@ -341,6 +374,7 @@ apply_locked() {
   else
     release_unifi_adblock
   fi
+  update_stage "Reloading and verifying CoreDNS"
   restart_coredns verify
   case $? in
     0) list_sum > "$APPLIED"; memory_note; build_blockpage ;;
@@ -482,6 +516,7 @@ blockpage_meta() {
 build_blockpage() {
   local tmp sum tab=$'\t'
   blockpage_wanted || { release_blockpage; return 0; }
+  update_stage "Checking block page index"
   [ -f "$MERGED" ] && [ -f "$MERGED_SOURCES" ] || return 0
   sum="$({ cat "$BASE_DIR/blocklist.sh" "$CATALOG" "$MERGED_SOURCES" "$UI_LIST" "$ENABLED_FILE" "$BLOCKPAGE_SRC"; sha256sum < "$MERGED"
            [ -f "$CUSTOM_BLOCK_FILE" ] && cat "$CUSTOM_BLOCK_FILE"; } 2>/dev/null | sha256sum)"
@@ -660,7 +695,8 @@ cmd_status() {
   pid="$(coredns_pid)"
   mem="$(coredns_memory)"
   notice="$(update_notice)"
-  echo "Version     : ${VERSION}${notice:+ ($notice)}"
+  echo "Version     : $VERSION"
+  [ -z "$notice" ] || echo "$notice"
   echo "Categories  : $(enabled_keys | paste -sd' ' | wrap_list)"
   if [ -f "$MERGED" ]; then
     n="$(wc -l < "$MERGED" | commas)"; n_ads="$(cat "$ADS" 2>/dev/null | wc -l | commas)"
@@ -718,7 +754,7 @@ cmd_install() {
   systemctl restart unifi-blocklist-watch.service
   systemctl start unifi-blocklist-update.timer
   echo
-  run_update_detached
+  run_update_detached || return 1
   echo
   cmd_status
 }
@@ -921,17 +957,51 @@ cmd_why() {
   fi
 }
 
-# Run the update under systemd so closing the SSH session can't interrupt it.
-run_update_detached() {
-  local since
-  if systemctl cat unifi-blocklist-update.service >/dev/null 2>&1; then
-    since="$(date '+%F %T')"
-    echo "Updating (runs in the background service; safe to disconnect)..."
-    systemctl start unifi-blocklist-update.service
-    journalctl -u unifi-blocklist-update.service --since "$since" -o cat --no-pager | grep -v '^20'
+# Only the update command reports stages. The watcher can call the same
+# apply functions independently. Keep transient progress off flash.
+PROGRESS=/run/unifi-blocklist.progress
+update_stage() {
+  [ "${reporting:-0}" = 1 ] || return 0
+  if [ -t 1 ]; then
+    echo "$1"
   else
-    cmd_update
+    echo "$1" > "$PROGRESS" || :
   fi
+}
+
+# Follow the systemd job without tying the service lifetime to SSH.
+run_update_detached() {
+  local unit=unifi-blocklist-update.service since job rc=0 start=$SECONDS
+  local stage previous="" elapsed
+  if ! systemctl cat "$unit" >/dev/null 2>&1; then
+    cmd_update
+    return $?
+  fi
+  since="$(date '+%F %T')"
+  echo "Refreshing lists via systemd. You can disconnect during this step."
+  if ! systemctl is-active --quiet "$unit"; then : > "$PROGRESS"; fi
+  systemctl start "$unit" &
+  job=$!
+  while kill -0 "$job" 2>/dev/null; do
+    stage="$(cat "$PROGRESS" 2>/dev/null)" || stage=""
+    stage="${stage:-Starting update service}"
+    elapsed=$((SECONDS - start))
+    if [ -t 1 ]; then
+      printf '\r[%02d:%02d] %-60.60s' "$((elapsed / 60))" "$((elapsed % 60))" "$stage"
+    elif [ "$stage" != "$previous" ]; then
+      echo "$stage"
+    fi
+    previous="$stage"
+    sleep 1
+  done
+  wait "$job" || rc=$?
+  [ ! -t 1 ] || echo
+  journalctl -u "$unit" --since "$since" -o cat --no-pager | grep -v '^20' || :
+  if [ "$rc" -ne 0 ]; then
+    echo "Refresh failed. See journalctl -u $unit -n 30"
+    return "$rc"
+  fi
+  echo "Refresh finished in $((SECONDS - start))s."
 }
 
 # Text UI (dialog): one checklist per UniFi category group.
@@ -939,8 +1009,8 @@ cmd_menu() {
   command -v dialog >/dev/null || { echo "dialog not installed, use: $0 categories / enable / disable"; return 1; }
   local groups=() choice g i items na picked current dirty=0 keys saved kind hint notice sel
   # One character per group: dialog jumps to the next tag starting with the typed key,
-  # so "1" and "10" would clash. A, L, S and Q are taken by the other menu entries.
-  local tags="1234567890BCDEFGHIJKMNOPRTUVWXYZ"
+  # so "1" and "10" would clash. A, L, S, U and Q are taken by the other menu entries.
+  local tags="1234567890BCDEFGHIJKMNOPRTVWXYZ"
   mapfile -t groups < <(awk -F'|' '$1=="C" && !seen[$2]++ {print $2}' "$CATALOG")
   keys="$(enabled_keys | grep -v '^$' | sort -u)"; saved="$keys"
 
@@ -953,7 +1023,7 @@ cmd_menu() {
       on=$(awk -F'|' -v g="$g" '$1=="C" && $2==g {print $3}' "$CATALOG" | grep -cxF -f <(echo "$keys") || true)
       menu+=("${tags:i:1}" "$(printf '%-34s %2s/%-2s on' "$g" "$on" "$total")")
     done
-    menu+=("" "" "A" "Apply now (download lists + reload)" "L" "Look up why a domain is blocked" "S" "Status" "Q" "Quit$( [ $dirty = 1 ] && echo ' (unsaved changes)')")
+    menu+=("" "" "A" "Apply now (download lists + reload)" "L" "Look up why a domain is blocked" "S" "Status" "U" "Check for updates and read release notes" "Q" "Quit$( [ $dirty = 1 ] && echo ' (unsaved changes)')")
 
     notice="$(update_notice)"
     choice=$(dialog --clear --title "unifi-blocklist $VERSION" --cancel-label "Quit" \
@@ -965,6 +1035,11 @@ cmd_menu() {
       A)
         save_enabled $keys; saved="$keys"; dirty=0; clear
         run_update_detached; echo; read -rp "Press Enter to return to the menu" _ ;;
+      U)
+        clear
+        cmd_check_update
+        echo
+        read -rp "Press Enter to return to the menu" _ ;;
       L)
         sel=$(dialog --title "Look up a domain" --inputbox "Domain or URL, e.g. ads.example.com" 8 60 3>&1 1>&2 2>&3) || continue
         [ -n "$sel" ] || continue
@@ -1031,6 +1106,7 @@ Categories
 Maintenance
   check               Check that this gateway is compatible (changes nothing)
   apply               Load the downloaded list again (DNS pauses ~10 s)
+  check-update        Check GitHub and read release notes without installing
   upgrade [--force]   Install the newest release, keeping your settings
   version             Show the installed version
   install             Set up the background services
@@ -1055,8 +1131,16 @@ case "${1:-}" in
   feeds)      cmd_feeds ;;
   why)        shift; cmd_why "$@" ;;
   check)      cmd_check ;;
+  check-update) cmd_check_update ;;
   upgrade)    shift; cmd_upgrade "$@" ;;
   version)    echo "$VERSION" ;;
-  ""|help|-h|--help) cmd_help ;;
+  ""|help|-h|--help)
+    cmd_help
+    notice="$(update_notice)"
+    if [ -n "$notice" ]; then
+      echo
+      echo "$notice"
+      echo "See what changed: $BASE_DIR/blocklist.sh check-update"
+    fi ;;
   *) echo "Unknown command: $1"; echo; cmd_help; exit 1 ;;
 esac

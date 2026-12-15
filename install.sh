@@ -30,15 +30,19 @@ if [ -z "$TAG" ] && [ -z "$BRANCH" ]; then
   TAG="$(grep -o -m1 '"tag_name": *"[^"]*"' <<< "$json" | sed -E 's/.*"([^"]*)"$/\1/' || true)"
   [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Could not find the latest release, installing main instead."; TAG=""; BRANCH=main; }
 fi
+# Show transfer progress on an interactive terminal, keeping pipes and logs clean.
+download=(-fsSL)
+if [ -t 2 ]; then download=(-fL --progress-bar); fi
 if [ -n "$TAG" ]; then
   echo "Downloading ${REPO} release ${TAG}..."
-  curl -fsSL "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz" | tar -xz -C "$tmp"
+  curl "${download[@]}" "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz" | tar -xz -C "$tmp"
 else
   echo "Downloading ${REPO} (${BRANCH})..."
-  curl -fsSL "https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz" | tar -xz -C "$tmp"
+  curl "${download[@]}" "https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz" | tar -xz -C "$tmp"
 fi
 src="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -1)"
 
+echo "Installing files and preserving settings..."
 mkdir -p "$DEST"
 for f in $FILES; do
   rm -rf "${DEST:?}/$f"

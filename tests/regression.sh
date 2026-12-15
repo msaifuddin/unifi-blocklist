@@ -59,3 +59,50 @@ touch -t 202001010000 "$CACHE_DIR/hg_tif"
 LIST_URLS=('https://example.org/private')
 [[ "$(cmd_feeds)" == *extra-* && "$(cmd_feeds)" != *private* ]]
 echo "Timer, cache, recovery, age, counts and extra feed tests passed."
+
+# Scheduled checks can be disabled without disabling the explicit check.
+UPDATE_CHECK=0
+fixture=v99.1.0
+curl() {
+  case "$*" in
+    */releases/latest) [ "$fixture" != offline ] || return 1
+      printf '{"tag_name":"%s"}\n' "$fixture" ;;
+    */RELEASE.md) echo 'Test release notes' ;;
+    *) echo "Unexpected request" > "$work/unexpected"; return 1 ;;
+  esac
+}
+check_for_update
+[ ! -f "$LATEST" ]
+result="$(cmd_check_update)"
+[[ "$result" == *'Test release notes'* && "$result" == *'upgrade'* ]]
+[[ "$(bash blocklist.sh)" == *'New release v99.1.0 available.'* ]]
+expect "$VERSION" "$(bash blocklist.sh version)"
+fixture=offline
+if cmd_check_update >/dev/null; then exit 1; fi
+[[ "$(update_notice)" == *v99.1.0* ]]
+fixture="v$VERSION"
+[[ "$(cmd_check_update)" == *'No newer stable release'* ]]
+expect '' "$(update_notice)"
+[ ! -e "$work/unexpected" ]
+
+PROGRESS="$work/progress"
+systemctl() {
+  case "$1" in
+    cat) return 0 ;;
+    is-active) return 1 ;;
+    start)
+      local reporting=1
+      update_stage "Feed 1/2  hg_pro"
+      sleep 1.3
+      return "$service_rc" ;;
+    *) return 1 ;;
+  esac
+}
+journalctl() { echo "Mock journal"; }
+service_rc=0
+result="$(run_update_detached)"
+[[ "$result" == *'Feed 1/2  hg_pro'* && "$result" == *'Refresh finished'* ]]
+service_rc=1
+if run_update_detached > "$work/output"; then exit 1; fi
+grep -q 'Refresh failed' "$work/output"
+echo "Release check, notice, progress and service failure tests passed."
