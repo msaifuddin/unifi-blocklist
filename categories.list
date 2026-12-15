@@ -77,26 +77,26 @@ S|ut1_webmail|https://raw.githubusercontent.com/olbat/ut1-blacklists/master/blac
 S|ut1_ai|https://raw.githubusercontent.com/olbat/ut1-blacklists/master/blacklists/ai/domains|UT1 ai
 
 # --- Not in UniFi: ad blocking tiers (pick one; higher tiers include lower) ---
-C|Ad Block (HaGeZi)|ADS_LIGHT|Light (57k)|hg_light
-C|Ad Block (HaGeZi)|ADS_NORMAL|Normal (161k)|hg_multi
-C|Ad Block (HaGeZi)|ADS_PRO|Pro - recommended (199k)|hg_pro
-C|Ad Block (HaGeZi)|ADS_PROPLUS|Pro++ (212k, may break some sites)|hg_proplus
-C|Ad Block (HaGeZi)|ADS_ULTIMATE|Ultimate (234k, breaks sites)|hg_ultimate
+C|Ad Block (HaGeZi)|ADS_LIGHT|Light|hg_light
+C|Ad Block (HaGeZi)|ADS_NORMAL|Normal|hg_multi
+C|Ad Block (HaGeZi)|ADS_PRO|Pro - recommended|hg_pro
+C|Ad Block (HaGeZi)|ADS_PROPLUS|Pro++ (may break some sites)|hg_proplus
+C|Ad Block (HaGeZi)|ADS_ULTIMATE|Ultimate (breaks sites)|hg_ultimate
 
-C|Security & Threat Protection|BOTNETS|Botnets (Threat Intel 897k)|hg_tif
+C|Security & Threat Protection|BOTNETS|Botnets (Threat Intel)|hg_tif
 C|Security & Threat Protection|COUNTERFEIT_BRANDS|Counterfeit Brands|hg_fake
 C|Security & Threat Protection|HACKING|Hacking|ut1_hacking
 C|Security & Threat Protection|SPYWARE|Spyware|ut1_stalkerware hg_tif
-C|Security & Threat Protection|MALWARE|Malware (Threat Intel 897k)|hg_tif
+C|Security & Threat Protection|MALWARE|Malware (Threat Intel)|hg_tif
 C|Security & Threat Protection|ANONYMIZERS|Anonymizers (VPN/proxy/DoH bypass)|hg_bypass
 C|Security & Threat Protection|DECEPTIVE_ADS|Deceptive Ads|hg_popupads
-C|Security & Threat Protection|PHISHING|Phishing (Threat Intel 897k)|hg_tif
+C|Security & Threat Protection|PHISHING|Phishing (Threat Intel)|hg_tif
 C|Security & Threat Protection|DNS_TUNNELING|DNS Tunneling|-
 C|Security & Threat Protection|QUESTIONABLE_ACTIVITIES|Questionable Activities|-
-C|Security & Threat Protection|DGA_DOMAINS|DGA Domains (626k, heavy)|nrd_dga7
+C|Security & Threat Protection|DGA_DOMAINS|DGA Domains (heavy)|nrd_dga7
 C|Security & Threat Protection|SPAM|Spam|-
 
-C|New or Risky Domains|NEWLY_REGISTERED_DOMAINS|Newly Registered Domains (3.2M, exceeds MAX_ENTRIES)|nrd_nrd7
+C|New or Risky Domains|NEWLY_REGISTERED_DOMAINS|Newly Registered Domains (may exceed MAX_ENTRIES)|nrd_nrd7
 C|New or Risky Domains|NEWLY_DISCOVERED_DOMAINS|Newly Discovered Domains|-
 C|New or Risky Domains|UNREACHABLE_DOMAINS|Unreachable Domains|-
 C|New or Risky Domains|EMPTY_DOMAINS|Empty Domains|-
@@ -119,7 +119,7 @@ C|Adult and Sensitive Content|UNRELIABLE_INFORMATION|Unreliable Information|ut1_
 C|Adult and Sensitive Content|ALCOHOL|Alcohol|-
 C|Adult and Sensitive Content|SEXUALITY|Sexuality|hg_nsfw
 C|Adult and Sensitive Content|CHILD_ABUSE|Child Abuse|-
-C|Adult and Sensitive Content|GAMBLING|Gambling (224k)|hg_gambling
+C|Adult and Sensitive Content|GAMBLING|Gambling|hg_gambling
 C|Adult and Sensitive Content|LINGERIE_AND_BIKINI|Lingerie and Bikini|ut1_lingerie
 C|Adult and Sensitive Content|SEX_EDUCATION|Sex Education|ut1_sexed
 C|Adult and Sensitive Content|DRUGS|Drugs|ut1_drugs

@@ -10,7 +10,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 REPO="msaifuddin/unifi-blocklist"
 
 BASE_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -137,7 +137,7 @@ save_enabled() { printf '%s\n' "$@" | grep -v '^$' | sort -u > "$ENABLED_FILE"; 
 # level ("ads") or only the other categories ("other").
 enabled_sources() {
   local keys
-  keys="$(enabled_keys | paste -sd'|')"
+  keys="$(enabled_keys | paste -sd'|' -)"
   [ -n "$keys" ] || return 0
   awk -F'|' -v keys="$keys" -v part="${1:-all}" -v ads="$EXCLUSIVE_GROUP" 'BEGIN{n=split(keys,k,"|"); for(i=1;i<=n;i++) want[k[i]]=1}
     $1=="C" && ($3 in want) && $5!="-" && (part=="all" || (part=="ads") == ($2==ads)) {m=split($5,s," "); for(i=1;i<=m;i++) print s[i]}' "$CATALOG" | sort -u
@@ -147,20 +147,28 @@ source_url() { awk -F'|' -v id="$1" '$1=="S" && $2==id {print $3}' "$CATALOG"; }
 # Download one source into the cache. On failure, or if it shrank by more than
 # half (truncated mirror), the previous cached copy is kept.
 fetch_source() {
-  local id="$1" url="$2" tmp="$3" n old
+  local id="$1" url="$2" tmp="$3" n old reason
+  local cache="$CACHE_DIR/$1" warning="$CACHE_DIR/$1.warning"
   if ! curl -fsSL --retry 3 --max-time 180 -o "$tmp/raw" "$url"; then
-    log "WARNING: download failed for $id, using cached copy"
+    reason="download failed"
+  elif ! normalise < "$tmp/raw" | sort -u > "$tmp/norm"; then
+    reason="empty or invalid list"
   else
-    normalise < "$tmp/raw" | sort -u > "$tmp/norm"
     n=$(wc -l < "$tmp/norm")
-    old=$( [ -f "$CACHE_DIR/$id" ] && wc -l < "$CACHE_DIR/$id" || echo 0)
-    if [ "$n" -eq 0 ] || [ "$n" -lt $((old / 2)) ]; then
-      log "WARNING: $id returned $n domains (cached: $old), using cached copy"
+    old=$( [ -f "$cache" ] && wc -l < "$cache" || echo 0)
+    if [ "$n" -eq 0 ] || [ $((2 * n)) -lt "$old" ]; then
+      reason="rejected $n domains (cached: $old)"
+    elif mv "$tmp/norm" "$cache"; then
+      rm -f "$warning"
+      return 0
     else
-      mv "$tmp/norm" "$CACHE_DIR/$id"
+      reason="cache write failed"
     fi
   fi
-  [ -f "$CACHE_DIR/$id" ]
+  echo "$reason" > "$warning"
+  [ -s "$cache" ] || { log "WARNING: $id: $reason, no cached copy"; return 1; }
+  log "WARNING: $id: $reason, using cached copy"
+  return 0
 }
 
 # CoreDNS writes its pidfile only after it has loaded the lists, so look the
@@ -254,7 +262,7 @@ cmd_update() {
   done
   for url in "${LIST_URLS[@]}"; do
     # Cache by URL, so reordering or replacing URLs never mixes up their copies.
-    id="extra-$(printf '%s' "$url" | sha256sum | cut -c1-12)"
+    id="$(extra_id "$url")"
     lists=$((lists + 1))
     if fetch_source "$id" "$url" "$tmp"; then files+=("$CACHE_DIR/$id"); srcs+=("$id|$url"); else log "ERROR: no copy of $url available, skipping it"; fi
   done
@@ -445,7 +453,7 @@ blockpage_wanted() { [ "${BLOCK_PAGE:-0}" = 1 ] && [ -d "$LIGHTTPD_WWW" ] && [ -
 # List names and the enabled categories behind them, as JSON for the page.
 blockpage_meta() {
   local keys
-  keys="$(enabled_keys | paste -sd'|')"
+  keys="$(enabled_keys | paste -sd'|' -)"
   awk -F'|' -v keys="$keys" -v ads="$EXCLUSIVE_GROUP" -v updated="$(date -r "$MERGED" '+%F %H:%M')" \
       -v shards="$BP_SHARDS" -v chars="$BP_CHARS" -v custom="$(basename "$CUSTOM_BLOCK_FILE")" '
     function js(v) { gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\"" }
@@ -567,8 +575,14 @@ cmd_watch() {
 
 # "Fri 2026-10-09 03:53:54 AEDT 12h left ..." from list-timers -> "2026-10-09 03:53|12h".
 next_update() {
-  systemctl --no-pager --no-legend list-timers unifi-blocklist-update.timer 2>/dev/null | awk '
-    NR == 1 && $1 != "n/a" { l = ""; for (i = 5; i <= NF && $i != "left"; i++) l = l (l ? " " : "") $i; print $2 " " substr($3, 1, 5) "|" l; exit }'
+  # Newer systemd omits "left". Stop before LAST, even for multi-part durations.
+  LC_ALL=C systemctl --no-pager --no-legend list-timers unifi-blocklist-update.timer 2>/dev/null | awk '
+    NR == 1 && $2 ~ /^[0-9]+-/ {
+      l = ""
+      for (i = 5; i <= NF && $i ~ /^[0-9.]+[a-z]+$/; i++) l = l (l ? " " : "") $i
+      print $2 " " substr($3, 1, 5) "|" l
+      exit
+    }'
 }
 
 # Last finished run of the update service (timer, menu, install or upgrade).
@@ -585,7 +599,61 @@ last_update() {
 wrap_list() { fold -s -w 56 | sed 's/ *$//; 1!s/^/              /'; }
 
 # 1234567 -> 1,234,567
-commas() { sed ':a;s/\B[0-9]\{3\}\>/,&/;ta'; }
+commas() {
+  awk '{ n=$1; tail=""; while (length(n)>3) {
+    tail="," substr(n,length(n)-2) tail; n=substr(n,1,length(n)-3)
+  } print n tail }'
+}
+
+# Include selected feeds only. Extra URLs may contain secrets, so show their cache IDs.
+extra_id() { printf 'extra-%s\n' "$(printf '%s' "$1" | sha256sum | cut -c1-12)"; }
+
+selected_feeds() {
+  local url
+  enabled_sources
+  [ "${#LIST_URLS[@]}" -gt 0 ] || return 0
+  for url in "${LIST_URLS[@]}"; do extra_id "$url"; done
+}
+
+cmd_feeds() {
+  local now id cache age note stamp total=0 warnings=0
+  now=$(date +%s)
+  while read -r id; do
+    [ -n "$id" ] || continue
+    cache="$CACHE_DIR/$id"
+    total=$((total + 1))
+    note=""
+    age="-"
+    if [ -s "$cache" ] && stamp=$(stat -c %Y "$cache" 2>/dev/null); then
+      age=$(( (now - stamp) / 3600 ))
+      [ "$age" -ge 24 ] && note="stale"
+      age="${age}h"
+      if [ -s "$cache.warning" ]; then
+        note="${note:+$note, }using cache: $(cat "$cache.warning")"
+      fi
+    else
+      note="no cache"
+      [ ! -s "$cache.warning" ] || note="$note: $(cat "$cache.warning")"
+    fi
+    [ -z "$note" ] || warnings=$((warnings + 1))
+    if [ "${1:-}" != summary ]; then
+      printf '%-20s %5s  %s\n' "$id" "$age" "${note:-ok}"
+    fi
+  done < <(selected_feeds | sort -u)
+  if [ "${1:-}" = summary ]; then
+    echo "Feeds       : $total selected, $warnings warnings$( [ "$warnings" -gt 0 ] && echo ' (run: blocklist.sh feeds)')"
+  fi
+}
+
+# Single-source categories share the count of the underlying cached domain list.
+category_label() {
+  local label="$1" src="$2" count
+  if [[ "$src" != "-" && "$src" != *" "* && -s "$CACHE_DIR/$src" ]]; then
+    count=$(wc -l < "$CACHE_DIR/$src" | commas)
+    label="$label ($count)"
+  fi
+  echo "$label"
+}
 
 cmd_status() {
   local pid mem notice n n_ads next left
@@ -597,7 +665,7 @@ cmd_status() {
   if [ -f "$MERGED" ]; then
     n="$(wc -l < "$MERGED" | commas)"; n_ads="$(cat "$ADS" 2>/dev/null | wc -l | commas)"
     [ "$n_ads" = 0 ] && n_ads=""
-    echo "Domains     : $n${n_ads:+ + $n_ads Ad Block} (downloaded $(date -r "$MERGED" '+%F %H:%M'))"
+    echo "Domains     : $n${n_ads:+ + $n_ads Ad Block} (last changed $(date -r "$MERGED" '+%F %H:%M'))"
   else
     echo "Domains     : none downloaded yet"
   fi
@@ -628,7 +696,8 @@ cmd_status() {
   fi
   if [ -n "$pid" ]; then echo "CoreDNS     : running (pid $pid${mem:+, ${mem% *} of ${mem#* } MB memory limit})"; else echo "CoreDNS     : not running"; fi
   systemctl is-active --quiet unifi-blocklist-watch.service && echo "Watcher     : running" || echo "Watcher     : stopped"
-  echo "Last update : $(last_update)"
+  echo "Last run    : $(last_update)"
+  cmd_feeds summary
   IFS='|' read -r next left <<< "$(next_update)"
   echo "Next update : ${next:-timer not running}${left:+ (in $left)}"
 }
@@ -736,7 +805,7 @@ cmd_categories() {
   while IFS='|' read -r _ g key label src; do
     [ "$g" != "$group" ] && { group="$g"; printf '\n%s\n' "$group"; }
     if [ "$src" = "-" ]; then mark="  n/a"; elif is_enabled "$key"; then mark="[ON] "; else mark="[  ] "; fi
-    printf '  %s %-28s %s\n' "$mark" "$key" "$label"
+    printf '  %s %-28s %s\n' "$mark" "$key" "$(category_label "$label" "$src")"
   done < <(grep '^C|' "$CATALOG")
   echo; echo "n/a = no free list available for this category"
 }
@@ -773,7 +842,7 @@ domain_suffixes() {
 # Enabled categories that use a source, as "group|label" (size notes dropped).
 source_categories() {
   local keys
-  keys="$(enabled_keys | paste -sd'|')"
+  keys="$(enabled_keys | paste -sd'|' -)"
   awk -F'|' -v id="$1" -v keys="$keys" 'BEGIN{n=split(keys,k,"|"); for(i=1;i<=n;i++) want[k[i]]=1}
     $1=="C" && ($3 in want) && index(" " $5 " ", " " id " ") {sub(/ \([^)]*\)$/, "", $4); print $2 "|" $4}' "$CATALOG"
 }
@@ -801,7 +870,7 @@ cmd_why() {
     done
   fi
   for url in "${LIST_URLS[@]}"; do
-    id="extra-$(printf '%s' "$url" | sha256sum | cut -c1-12)"
+    id="$(extra_id "$url")"
     [ -f "$CACHE_DIR/$id" ] && ours="$ours"$'\n'"$(grep -xF -- "$sfx" "$CACHE_DIR/$id" | awk -v u="$url" '{print $0 "  (LIST_URLS: " u ")"}')"
   done
   [ -f "$CUSTOM_BLOCK_FILE" ] && ours="$ours"$'\n'"$(normalise < "$CUSTOM_BLOCK_FILE" | grep -xF -- "$sfx" | sed 's/$/  (custom-block.list)/')"
@@ -920,7 +989,7 @@ cmd_menu() {
         while IFS='|' read -r _ _ key label src; do
           if [ "$src" = "-" ]; then na="${na}${label}, "; continue; fi
           grep -qxF "$key" <<< "$keys" && current=on || current=off
-          items+=("$key" "$label" "$current")
+          items+=("$key" "$(category_label "$label" "$src")" "$current")
         done < <(awk -F'|' -v g="$g" '$1=="C" && $2==g' "$CATALOG")
         # --separate-output is only valid for checklists; dialog 1.3 rejects it with --radiolist.
         kind=(--separate-output --checklist); hint="Space = toggle, Enter = OK."
@@ -950,6 +1019,7 @@ Usage: $0 <command>
 Everyday
   menu                Choose categories in a menu and apply them
   status              Show what is selected, applied and running
+  feeds               Show selected feed cache ages and download warnings
   update              Download the lists now and apply them if they changed
   why DOMAIN          Show which list and category block a domain, if any
 
@@ -982,6 +1052,7 @@ case "${1:-}" in
   apply)      cmd_apply force ;;
   watch)      cmd_watch ;;
   status)     cmd_status ;;
+  feeds)      cmd_feeds ;;
   why)        shift; cmd_why "$@" ;;
   check)      cmd_check ;;
   upgrade)    shift; cmd_upgrade "$@" ;;

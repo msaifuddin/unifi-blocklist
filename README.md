@@ -42,6 +42,8 @@ Block page: what a blocked site shows (here with a made-up name).
 
 **Will not work** on gateways without UniFi OS, such as the USG and older EdgeOS-based models.
 
+On 15 December 2026, a UCG Ultra running UniFi OS 6.0.19 and CoreDNS `1.11.3-10+g268a2d5a23c4` passed the compatibility check and both DNS blocking probes with unifi-blocklist 1.3.0.
+
 ## Installation
 
 You need a computer on the same network as the gateway and about 10 minutes.
@@ -98,19 +100,24 @@ On the gateway:
 It should look like this (with your own categories), with `Applied : yes` and the watcher running:
 
 ```
-Version     : 1.3.0
+Version     : 1.3.1
 Categories  : ADS_PRO BOTNETS COUNTERFEIT_BRANDS CRYPTOCURRENCY
               CRYPTOMINING DECEPTIVE_ADS GAMBLING HACKING MALWARE
               PHISHING SPYWARE
-Domains     : 1,099,865 + 201,729 Ad Block (downloaded 2026-10-18 12:07)
+Domains     : 431,637 + 237,143 Ad Block (last changed 2026-12-14 22:56)
 Ad Block    : selected level replaces UniFi's own list
 Block page  : shows the category and list
 Applied     : yes
-CoreDNS     : running (pid 919559, 193 of 265 MB memory limit)
+CoreDNS     : running (pid 2854004, 98 of 265 MB memory limit)
 Watcher     : running
-Last update : 2026-10-18 12:09 (ok)
-Next update : 2026-10-19 00:13 (in 12h)
+Last run    : 2026-12-15 11:08 (ok)
+Feeds       : 9 selected, 0 warnings
+Next update : 2026-12-15 23:20 (in 10min)
 ```
+
+**Checking feed health.** Run `/data/unifi-blocklist/blocklist.sh feeds` for each selected feed’s cache age in whole hours. A warning means the cache is missing, at least 24 hours old, or the last attempt failed or rejected a download. A successful fetch clears that feed’s warning. The age measures time since the gateway accepted a download. The publisher may have updated the source since then.
+
+**Last run** reports the update service result. It can succeed using cached data, so check **Feeds** too. **Last changed** shows when the merged files were replaced. An unchanged refresh leaves this time alone.
 
 From any computer on a filtered network (works on Windows, macOS and Linux):
 
@@ -159,7 +166,7 @@ The groups and names match the CyberSecure Enhanced list in the UniFi UI. Each c
 
 The full mapping of categories to lists is in [`categories.list`](categories.list).
 
-**Size matters:** every domain uses memory, and UniFi limits the filter (CoreDNS) to about 265 MB on a UCG Ultra. 1.2 million domains use about 195 MB of that. If the filter reaches the limit, the system stops and restarts it, and DNS pauses each time. `status` shows the current use. Large lists include Threat Intelligence (897k), DGA Domains (626k), Gambling (224k) and Newly Registered Domains (3.2M). A safety limit of 1.3 million domains in total (`MAX_ENTRIES` in `blocklist.conf`) stops an oversized selection from being applied; the previous lists stay active instead.
+**Size matters:** every domain uses memory, and UniFi limits the filter (CoreDNS) to about 265 MB on a UCG Ultra. 1.2 million domains use about 195 MB of that. If the filter reaches the limit, the system stops and restarts it, and DNS pauses each time. `status` shows the current use. The menu and `categories` show cached domain counts for single-source categories. Categories can share a feed, so adding the counts can overstate the total. Newly Registered Domains alone may exceed the limit. A safety limit of 1.3 million domains in total (`MAX_ENTRIES` in `blocklist.conf`) stops an oversized selection from being applied; the previous lists stay active instead.
 
 ## Everyday use
 
@@ -216,7 +223,7 @@ Result      : blocked by the list entries above
 **How you find out.** Each time the lists are updated, the script also asks GitHub for the newest release of this project. That happens 5 minutes after the gateway starts, every 12 hours after that, and whenever you run an update yourself (menu **Apply**, `blocklist.sh update`). A new release is therefore noticed within about half a day. If it's newer than what's installed, `status` and the menu show:
 
 ```
-Version     : 1.2.2 (update available: 1.3.0, run: blocklist.sh upgrade)
+Version     : 1.3.0 (update available: 1.3.1, run: blocklist.sh upgrade)
 ```
 
 The same line is written to the log (`grep unifi-blocklist /var/log/messages`). Nothing is installed automatically.
@@ -232,7 +239,7 @@ It installs the newest release and keeps your settings, categories and custom do
 **Install a specific version.** To install an older release (for example if a new one causes problems), or the development version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/msaifuddin/unifi-blocklist/main/install.sh | TAG=v1.2.2 bash
+curl -fsSL https://raw.githubusercontent.com/msaifuddin/unifi-blocklist/main/install.sh | TAG=v1.3.0 bash
 curl -fsSL https://raw.githubusercontent.com/msaifuddin/unifi-blocklist/main/install.sh | BRANCH=main bash
 ```
 

@@ -51,7 +51,7 @@
 <text x="131.0" y="179.5" fill="#000000">│</text>
 <text x="275.0 284.0 293.0" y="179.5" fill="#ffffff" font-weight="bold">[*]</text>
 <text x="311.0" y="179.5" fill="#ff0000" font-weight="bold">B</text>
-<text x="320.0 329.0 338.0 347.0 356.0 365.0 383.0 392.0 401.0 410.0 419.0 428.0 437.0 455.0 464.0 473.0 482.0 491.0 509.0 518.0 527.0 536.0 545.0" y="179.5" fill="#ffff00" font-weight="bold">otnets(ThreatIntel897k)</text>
+<text x="320.0 329.0 338.0 347.0 356.0 365.0 383.0 392.0 401.0 410.0 419.0 428.0 437.0 455.0 464.0 473.0 482.0 491.0 500.0 518.0 527.0 536.0 545.0 554.0 563.0 572.0 581.0 590.0" y="179.5" fill="#ffff00" font-weight="bold">otnets(ThreatIntel)(268,260)</text>
 <text x="770.0" y="179.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="788.0" y="179.5" fill="#000000">│</text>
 <rect x="14.0" y="184.0" width="99.6" height="18.5" fill="#0000ee"/>
@@ -61,7 +61,7 @@
 <text x="113.0" y="197.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="131.0 275.0 284.0 293.0" y="197.5" fill="#000000">│[*]</text>
 <text x="311.0" y="197.5" fill="#cd0000">C</text>
-<text x="320.0 329.0 338.0 347.0 356.0 365.0 374.0 383.0 392.0 401.0 419.0 428.0 437.0 446.0 455.0 464.0" y="197.5" fill="#5c5cff" font-weight="bold">ounterfeitBrands</text>
+<text x="320.0 329.0 338.0 347.0 356.0 365.0 374.0 383.0 392.0 401.0 419.0 428.0 437.0 446.0 455.0 464.0 482.0 491.0 500.0 509.0 518.0 527.0 536.0" y="197.5" fill="#5c5cff" font-weight="bold">ounterfeitBrands(9,887)</text>
 <text x="770.0" y="197.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="788.0" y="197.5" fill="#000000">│</text>
 <rect x="14.0" y="202.0" width="99.6" height="18.5" fill="#0000ee"/>
@@ -71,7 +71,7 @@
 <text x="113.0" y="215.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="131.0 275.0 284.0 293.0" y="215.5" fill="#000000">│[*]</text>
 <text x="311.0" y="215.5" fill="#cd0000">H</text>
-<text x="320.0 329.0 338.0 347.0 356.0 365.0" y="215.5" fill="#5c5cff" font-weight="bold">acking</text>
+<text x="320.0 329.0 338.0 347.0 356.0 365.0 383.0 392.0 401.0 410.0 419.0" y="215.5" fill="#5c5cff" font-weight="bold">acking(197)</text>
 <text x="770.0" y="215.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="788.0" y="215.5" fill="#000000">│</text>
 <rect x="14.0" y="220.0" width="99.6" height="18.5" fill="#0000ee"/>
@@ -91,7 +91,7 @@
 <text x="113.0" y="251.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="131.0 275.0 284.0 293.0" y="251.5" fill="#000000">│[*]</text>
 <text x="311.0" y="251.5" fill="#cd0000">M</text>
-<text x="320.0 329.0 338.0 347.0 356.0 365.0 383.0 392.0 401.0 410.0 419.0 428.0 437.0 455.0 464.0 473.0 482.0 491.0 509.0 518.0 527.0 536.0 545.0" y="251.5" fill="#5c5cff" font-weight="bold">alware(ThreatIntel897k)</text>
+<text x="320.0 329.0 338.0 347.0 356.0 365.0 383.0 392.0 401.0 410.0 419.0 428.0 437.0 455.0 464.0 473.0 482.0 491.0 500.0 518.0 527.0 536.0 545.0 554.0 563.0 572.0 581.0 590.0" y="251.5" fill="#5c5cff" font-weight="bold">alware(ThreatIntel)(268,260)</text>
 <text x="770.0" y="251.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="788.0" y="251.5" fill="#000000">│</text>
 <rect x="14.0" y="256.0" width="99.6" height="18.5" fill="#0000ee"/>
@@ -111,7 +111,7 @@
 <text x="113.0" y="287.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="131.0 275.0 284.0 293.0" y="287.5" fill="#000000">│[*]</text>
 <text x="311.0" y="287.5" fill="#cd0000">D</text>
-<text x="320.0 329.0 338.0 347.0 356.0 365.0 374.0 383.0 401.0 410.0 419.0" y="287.5" fill="#5c5cff" font-weight="bold">eceptiveAds</text>
+<text x="320.0 329.0 338.0 347.0 356.0 365.0 374.0 383.0 401.0 410.0 419.0 437.0 446.0 455.0 464.0 473.0 482.0 491.0 500.0" y="287.5" fill="#5c5cff" font-weight="bold">eceptiveAds(71,360)</text>
 <text x="770.0" y="287.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="788.0" y="287.5" fill="#000000">│</text>
 <rect x="14.0" y="292.0" width="99.6" height="18.5" fill="#0000ee"/>
@@ -121,7 +121,7 @@
 <text x="113.0" y="305.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="131.0 275.0 284.0 293.0" y="305.5" fill="#000000">│[*]</text>
 <text x="311.0" y="305.5" fill="#cd0000">P</text>
-<text x="320.0 329.0 338.0 347.0 356.0 365.0 374.0 392.0 401.0 410.0 419.0 428.0 437.0 446.0 464.0 473.0 482.0 491.0 500.0 518.0 527.0 536.0 545.0 554.0" y="305.5" fill="#5c5cff" font-weight="bold">hishing(ThreatIntel897k)</text>
+<text x="320.0 329.0 338.0 347.0 356.0 365.0 374.0 392.0 401.0 410.0 419.0 428.0 437.0 446.0 464.0 473.0 482.0 491.0 500.0 509.0 527.0 536.0 545.0 554.0 563.0 572.0 581.0 590.0 599.0" y="305.5" fill="#5c5cff" font-weight="bold">hishing(ThreatIntel)(268,260)</text>
 <text x="770.0" y="305.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="788.0" y="305.5" fill="#000000">│</text>
 <rect x="14.0" y="310.0" width="99.6" height="18.5" fill="#0000ee"/>
@@ -131,7 +131,7 @@
 <text x="113.0" y="323.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="131.0 275.0 293.0" y="323.5" fill="#000000">│[]</text>
 <text x="311.0" y="323.5" fill="#cd0000">D</text>
-<text x="320.0 329.0 347.0 356.0 365.0 374.0 383.0 392.0 401.0 419.0 428.0 437.0 446.0 455.0 464.0 482.0 491.0 500.0 509.0 518.0 527.0" y="323.5" fill="#5c5cff" font-weight="bold">GADomains(626k,heavy)</text>
+<text x="320.0 329.0 347.0 356.0 365.0 374.0 383.0 392.0 401.0 419.0 428.0 437.0 446.0 455.0 464.0 473.0" y="323.5" fill="#5c5cff" font-weight="bold">GADomains(heavy)</text>
 <text x="770.0" y="323.5" fill="#ffffff" font-weight="bold">│</text>
 <text x="788.0" y="323.5" fill="#000000">│</text>
 <rect x="14.0" y="328.0" width="99.6" height="18.5" fill="#0000ee"/>
