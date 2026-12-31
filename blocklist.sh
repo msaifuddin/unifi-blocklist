@@ -10,7 +10,7 @@
 
 set -uo pipefail
 
-VERSION="1.3.2"
+VERSION="1.4.0"
 REPO="msaifuddin/unifi-blocklist"
 
 BASE_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -47,11 +47,12 @@ APPLIED="${STATE_DIR}/applied.sha256"  # checksum of the list CoreDNS was last v
 PREVIOUS="${STATE_DIR}/target.prev"    # block file as it was before the last apply (rollback)
 LATEST="${STATE_DIR}/latest-version"   # newest release seen on GitHub
 ADS="${STATE_DIR}/ads.list"            # last good Ad Block list, when it replaces UniFi's
+ADS_FALLBACK="${STATE_DIR}/ads.fallback"  # exists while UniFi's own list stands in for a level that never arrived
 ADS_DIR="${STATE_DIR}/unifi-adblock"   # replacement for UNIFI_LIST_DIR (mounted read-only)
 ADS_PREV="${STATE_DIR}/unifi-adblock.prev"  # replacement as it was before the last apply (rollback)
 UNIFI_OTHER="${STATE_DIR}/unifi-other-rows.csv"  # UniFi's rows for other categories, kept as they are
 UPDATER_BLOCK_DIR="${STATE_DIR}/updater-tmp"    # empty, mounted read-only over UNIFI_UPDATER_TMP
-ADS_MOUNTED="${STATE_DIR}/unifi-adblock.mounted" # exists while we have UniFi's Ad Block list replaced
+ADS_MOUNTED="${STATE_DIR}/unifi-adblock.mounted" # exists while our Ad Block mounts should be in place
 UNIFI_LIST_DIR="/etc/utm/pre_categorized_list"            # UniFi's Ad Block list (CSV)
 UNIFI_UPDATER_TMP="/usr/share/ubios-udapi-server/utm/tmp"   # where UniFi's updater unpacks new lists
 CGROUP="/sys/fs/cgroup/utm_content_filtering_service"     # CoreDNS's memory-limited cgroup
@@ -62,7 +63,19 @@ BP_SUM="${STATE_DIR}/blockpage.sha256"         # inputs the index was last built
 BP_MOUNTED="${STATE_DIR}/blockpage.mounted"    # exists while our block page is mounted
 LIGHTTPD_WWW="/usr/share/lighttpd/www"         # UniFi's block page (served for 203.0.113.250)
 LOCK="/run/unifi-blocklist.lock"
+RUN_LOCK="/run/unifi-blocklist-update.lock"    # one download run at a time (LOCK is only held while applying)
+PROBLEM="${STATE_DIR}/problem"                 # what went wrong with the last downloads, empty or absent if nothing did
+ATTEMPTED="${STATE_DIR}/attempted"             # category selection of the last full update; retries keep to it
+FAILING="${STATE_DIR}/failing"                 # lists that fail now: id, since when, missing or cached, cause
+ACTIVE_SINCE="${STATE_DIR}/active-since"        # touched when CoreDNS runs with the current lists
+EMAIL_CHOICE="${BASE_DIR}/email.enabled"       # yes or no (yours); absent = never asked
+EMAIL_DIR="${STATE_DIR}/email"                 # what was sent and what is still open
+EMAIL_LOCK="/run/unifi-blocklist-email.lock"
+EMAIL_API="http://127.0.0.1:11081/api"         # UniFi's own local service, undocumented
+GITHUB_PROBE="https://raw.githubusercontent.com/${REPO}/main/LICENSE"
+HAGEZI_PROBE="https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/hoster-onlydomains.txt"
 SYSTEMD_DIR="/etc/systemd/system"
+UNITS="unifi-blocklist-watch.service unifi-blocklist-update.service unifi-blocklist-update.timer unifi-blocklist-retry.service unifi-blocklist-retry.timer"
 # Marks the boundary between UniFi's own entries and ours. ".invalid" is a
 # reserved TLD (RFC 2606) so blocking it is harmless.
 SENTINEL="unifi-blocklist-sentinel.invalid"
@@ -77,8 +90,10 @@ log() { logger -t unifi-blocklist -- "$*"; echo "$(date '+%F %T') $*"; }
 latest_release() {
   local json tag
   # Read the whole response first: grep -m1 on the pipe can cut curl off ("Failed writing body").
-  json="$(curl -fsS --max-time 20 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${REPO}/releases/latest")" || return 1
+  json="$(curl -fsS --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null)" || json=""
   tag="$(grep -o -m1 '"tag_name": *"[^"]*"' <<< "$json" | sed -E 's/.*"([^"]*)"$/\1/')"
+  # The API limits requests per address; the website's redirect to the newest release doesn't.
+  [ -n "$tag" ] || tag="$(curl -fsSLI --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null | sed 's#.*/##')"
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
   echo "$tag"
 }
@@ -111,7 +126,7 @@ cmd_check_update() {
   local tag notes
   echo "Installed: v$VERSION"
   echo "Checking GitHub for the latest stable release..."
-  tag="$(latest_release)" || { echo "Could not check GitHub. Try again later."; return 1; }
+  tag="$(latest_release)" || { echo "Could not look up the latest release."; diagnose; diagnosis_text; return 1; }
   mkdir -p "$STATE_DIR" && echo "${tag#v}" > "$LATEST"
   echo "Latest:    $tag"
   if version_gt "${tag#v}" "$VERSION"; then
@@ -130,26 +145,42 @@ cmd_check_update() {
 
 # Reinstall from the newest release; the installer keeps settings and state.
 cmd_upgrade() {
-  local tag
-  tag="$(latest_release)" || { echo "Could not find the latest release on GitHub."; return 1; }
+  local tag installer rc=0
+  tag="$(latest_release)" || {
+    echo "Could not look up the latest release. Nothing was changed, v$VERSION keeps running."
+    diagnose; diagnosis_text
+    return 1
+  }
   echo "Installed: v$VERSION, latest release: $tag"
   if ! version_gt "${tag#v}" "$VERSION" && [ "${1:-}" != "--force" ]; then
     echo "Already up to date (use 'upgrade --force' to reinstall)."
     return 0
   fi
   echo "Downloading the $tag installer..."
-  curl -fsSL "https://raw.githubusercontent.com/${REPO}/${tag}/install.sh" | TAG="$tag" bash
+  # Run it only once it has arrived completely.
+  installer="$(mktemp)" || return 1
+  if curl -fsL --retry 2 --connect-timeout 10 --max-time 60 -o "$installer" "https://raw.githubusercontent.com/${REPO}/${tag}/install.sh" && bash -n "$installer" 2>/dev/null; then
+    TAG="$tag" bash "$installer" || rc=$?
+  else
+    echo "Could not download the installer. Nothing was changed, v$VERSION keeps running."
+    diagnose; diagnosis_text
+    rc=1
+  fi
+  rm -f "$installer"
+  return "$rc"
 }
 
 # Strip comments and convert hosts / adblock / plain formats into bare domains.
-normalise() {
+# Plain bytes (LC_ALL=C) is about 50 times faster than UTF-8. Domains are ASCII.
+normalise() (
+  export LC_ALL=C
   tr -d '\r' \
     | sed -E 's/[#!].*$//; s/^\|\|//; s/\^.*$//; s/^(0\.0\.0\.0|127\.0\.0\.1|::1?)[[:space:]]+//; s/^\*\.//' \
     | awk '{print tolower($1)}' \
     | grep -E '^([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]{2,63}$' \
     | grep -vE '^[0-9.]+$' \
     | grep -vxE 'localhost|localhost\.localdomain|local|broadcasthost'
-}
+)
 
 # --- category catalog -------------------------------------------------------
 
@@ -170,32 +201,225 @@ enabled_sources() {
 }
 source_url() { awk -F'|' -v id="$1" '$1=="S" && $2==id {print $3}' "$CATALOG"; }
 
-# Download one source into the cache. On failure, or if it shrank by more than
-# half (truncated mirror), the previous cached copy is kept.
-fetch_source() {
-  local id="$1" url="$2" tmp="$3" n old reason
-  local cache="$CACHE_DIR/$1" warning="$CACHE_DIR/$1.warning"
-  if ! curl -fsSL --retry 3 --max-time 180 -o "$tmp/raw" "$url"; then
-    reason="download failed"
-  elif ! normalise < "$tmp/raw" | sort -u > "$tmp/norm"; then
-    reason="empty or invalid list"
-  else
-    n=$(wc -l < "$tmp/norm")
-    old=$( [ -f "$cache" ] && wc -l < "$cache" || echo 0)
-    if [ "$n" -eq 0 ] || [ $((2 * n)) -lt "$old" ]; then
-      reason="rejected $n domains (cached: $old)"
-    elif mv "$tmp/norm" "$cache"; then
-      rm -f "$warning"
-      return 0
-    else
-      reason="cache write failed"
+# Mirror addresses of a list URL as "url|name", in the order to try them. None for
+# a URL with a query string: it may hold a token that mirrors must not see.
+mirror_urls() {
+  awk -F'|' -v url="$1" '$1=="M" && index(url, $2)==1 && !index(url, "?") {print $3 substr(url, length($2) + 1) "|" $4}' "$CATALOG"
+}
+
+# Why curl failed: $1 = its exit code, $2 = the HTTP status.
+failure_text() {
+  case "$1" in
+    5|6)            echo "name lookup failed" ;;
+    7)              echo "connection failed" ;;
+    22)             echo "HTTP $2" ;;
+    28)             echo "timed out" ;;
+    35|51|58|59|60) echo "secure connection failed" ;;
+    *)              echo "download broke off (curl error $1)" ;;
+  esac
+}
+
+# "<curl exit code> <HTTP status>" of a quick request, status 000 = no answer.
+probe() {
+  local code rc=0
+  code="$(curl -sI --connect-timeout 5 --max-time 8 -o /dev/null -w '%{http_code}' "$1" 2>/dev/null)" || rc=$?
+  echo "$rc ${code:-000}"
+}
+
+# Find out what is wrong when a source fails, in at most about 8 seconds. Sets
+# DIAG: internet, dns, tls, github (down), hagezi (gone from GitHub), or ok, and
+# DIAG_WHY. "internet" and "dns" need every address below to fail, so one
+# blocked or broken host is never taken for a dead connection.
+DIAG=""; DIAG_WHY=""
+diagnose() {
+  local d gh hz n=0 url online=0 mirrors=0 rc code
+  d="$(mktemp -d)" || return 0
+  probe "$GITHUB_PROBE" > "$d/github" &
+  probe "$HAGEZI_PROBE" > "$d/hagezi" &
+  probe https://1.1.1.1/ > "$d/ip.1" &
+  probe https://8.8.8.8/ > "$d/ip.2" &
+  while IFS='|' read -r url _; do n=$((n + 1)); probe "$url" > "$d/mirror.$n" & done < <(mirror_urls "$HAGEZI_PROBE" 2>/dev/null)
+  wait
+  gh="$(cat "$d/github")"; hz="$(cat "$d/hagezi")"
+  grep -qv ' 000$' "$d"/ip.* && online=1
+  [ "$n" -gt 0 ] && grep -qv ' 000$' "$d"/mirror.* && mirrors=1
+  rc="${gh% *}"; code="${gh#* }"
+  DIAG_WHY="$(failure_text "$rc" "$code")"
+  if [ "$code" != 000 ]; then
+    if [ "$code" -ge 500 ]; then DIAG=github; DIAG_WHY="HTTP $code"
+    elif [ "${hz#* }" = 000 ] || [ "${hz#* }" -ge 400 ]; then DIAG=hagezi; DIAG_WHY="$(failure_text "$([ "${hz#* }" = 000 ] && echo "${hz% *}" || echo 22)" "${hz#* }")"
+    else DIAG=ok; DIAG_WHY=""; fi
+  elif [ "$rc" = 35 ] || [ "$rc" = 60 ]; then DIAG=tls
+  elif [ "$mirrors" = 1 ]; then DIAG=github
+  elif [ "$online" = 0 ]; then DIAG=internet
+  elif [ "$rc" = 6 ] || [ -z "$(dig +short +time=2 +tries=1 github.com A 2>/dev/null | grep -E '^[0-9]')" ]; then DIAG=dns
+  else DIAG=github; fi
+  rm -rf "$d"
+}
+
+# The diagnosis for people: what is wrong, what to check, how to test it.
+diagnosis_text() {
+  case "$DIAG" in
+    internet) echo "Problem     : can't reach any download server. This gateway seems to have"
+              echo "              no internet connection."
+              echo "Check       : the internet status in UniFi, or your ISP"
+              echo "Test        : ping -c 3 1.1.1.1" ;;
+    dns)      echo "Problem     : can't look up any download server. The internet connection"
+              echo "              works, but DNS on this gateway doesn't."
+              echo "Check       : the DNS servers of your internet (WAN) connection in UniFi"
+              echo "Test        : dig +short github.com   (should print an address)" ;;
+    tls)      echo "Problem     : secure connections (HTTPS) to GitHub fail."
+              echo "Check       : the gateway's clock (now $(date '+%F %H:%M %Z')), or a"
+              echo "              firewall or ISP that intercepts HTTPS"
+              echo "Test        : curl -sSI https://github.com | head -1" ;;
+    github)   echo "Problem     : GitHub can't be reached ($DIAG_WHY). The internet"
+              echo "              connection works, so this is usually temporary."
+              echo "Check       : https://www.githubstatus.com"
+              echo "Test        : curl -sSI https://raw.githubusercontent.com | head -1" ;;
+    hagezi)   echo "Problem     : HaGeZi's lists are not available on GitHub ($DIAG_WHY)."
+              echo "              GitHub itself works. The account may be suspended, or"
+              echo "              the lists were moved or removed."
+              echo "Check       : https://github.com/hagezi/dns-blocklists" ;;
+    *)        echo "Problem     : some downloads failed, but GitHub, HaGeZi's lists and the"
+              echo "              internet connection work right now." ;;
+  esac
+}
+
+# Per run: servers that didn't answer, and whether there is a connection at all.
+HOSTS_DOWN=" "; OFFLINE=0
+
+# Download one URL into the cache of source $1. Refuses a list that is empty,
+# incomplete or shrank by more than half. Returns 1 if the download failed and 2
+# if the list was refused; sets "reason" (from fetch_source) in both cases.
+download_source() {
+  local url="$2" tmp="$3" cache="$CACHE_DIR/$1" n old host code rc=0 stated
+  host="${url#*://}"; host="${host%%/*}"
+  if [ "$OFFLINE" = 1 ]; then reason="no connection"; return 1; fi
+  if [[ "$HOSTS_DOWN" == *" $host "* ]]; then reason="no connection to $host"; return 1; fi
+  rm -f "$tmp/raw"
+  code="$(curl -fsL --retry 2 --connect-timeout 10 --max-time 180 --speed-limit 1000 --speed-time 30 -o "$tmp/raw" -w '%{http_code}' "$url" 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 23 ]; then reason="could not save the download (disk full?)"; return 2; fi
+  if [ "$rc" -ne 0 ]; then
+    reason="$(failure_text "$rc" "$code")"
+    # No answer at all: don't wait for this server again in this run.
+    if [ "$rc" -ne 22 ] && [ ! -s "$tmp/raw" ]; then
+      HOSTS_DOWN="$HOSTS_DOWN$host "
+      [ -n "$DIAG" ] || diagnose
+      case "$DIAG" in internet|dns) OFFLINE=1 ;; esac
     fi
+    return 1
+  fi
+  if head -c 1000 "$tmp/raw" | grep -qaiE '<(!doctype|html|head|body)'; then
+    reason="got a web page instead of a list"
+    return 1
+  fi
+  if ! normalise < "$tmp/raw" | sort -u > "$tmp/norm"; then
+    reason="empty or invalid list"
+    return 2
+  fi
+  n=$(wc -l < "$tmp/norm")
+  old=$( [ -f "$cache" ] && wc -l < "$cache" || echo 0)
+  # HaGeZi's lists state how many entries they have.
+  stated="$(grep -m1 -aiE '^# *Number of entries:' "$tmp/raw" | tr -dc '0-9')"
+  if [ -n "$stated" ] && [ $((100 * n)) -lt $((95 * stated)) ]; then
+    reason="incomplete list, $n of $stated domains"
+    return 2
+  fi
+  if [ "$n" -eq 0 ] || [ $((2 * n)) -lt "$old" ]; then
+    reason="rejected $n domains (cached: $old)"
+    return 2
+  fi
+  mv "$tmp/norm" "$cache" || { reason="cache write failed"; return 2; }
+}
+
+# Refresh the cached copy of one source. Its mirrors are only used when the
+# official download fails, not when that list is refused. If nothing usable
+# arrives, the previous cached copy is kept. Counts new copies in "fetched".
+fetch_source() {
+  local id="$1" url="$2" tmp="$3" reason="" official rc=0 mirror name
+  local cache="$CACHE_DIR/$1" warning="$CACHE_DIR/$1.warning"
+  download_source "$id" "$url" "$tmp" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    rm -f "$warning" "$cache.mirror"
+    fetched=$((${fetched:-0} + 1))
+    return 0
+  fi
+  official="$reason"
+  if [ "$rc" -eq 1 ]; then
+    while IFS='|' read -r mirror name; do
+      if download_source "$id" "$mirror" "$tmp"; then
+        rm -f "$warning"
+        echo "$name mirror, GitHub: $official" > "$cache.mirror"
+        fetched=$((${fetched:-0} + 1))
+        log "$id: not available on GitHub ($official), downloaded from the official $name mirror"
+        return 0
+      fi
+      [ "$OFFLINE" = 1 ] || log "WARNING: $id: $name mirror: $reason"
+      reason="$official, mirrors failed too"
+    done < <(mirror_urls "$url")
+    [ "$OFFLINE" = 0 ] || reason="$official"
   fi
   echo "$reason" > "$warning"
   [ -s "$cache" ] || { log "WARNING: $id: $reason, no cached copy"; return 1; }
   log "WARNING: $id: $reason, using cached copy"
   return 0
 }
+
+# Write (or clear) the report on failed downloads: the cause, what is still
+# active and what happens next. Shown by update, install, the menu and status.
+write_report() {
+  local id now failed=0 total=0 cached=0 oldest=0 age missing="" hagezi=0
+  now=$(date +%s)
+  while read -r id; do
+    [ -n "$id" ] || continue
+    total=$((total + 1))
+    [ -s "$CACHE_DIR/$id.warning" ] || continue
+    failed=$((failed + 1))
+    case "$id" in hg_*|nrd_*) hagezi=1 ;; esac
+    if [ -s "$CACHE_DIR/$id" ]; then
+      cached=$((cached + 1))
+      age=$(( (now - $(stat -c %Y "$CACHE_DIR/$id")) / 3600 ))
+      [ "$age" -le "$oldest" ] || oldest="$age"
+    else
+      missing="$missing $id"
+    fi
+  done < <(selected_feeds | sort -u)
+  if [ "$failed" -eq 0 ]; then rm -f "$PROBLEM" "$FAILING"; return 0; fi
+  [ -n "$DIAG" ] || diagnose
+  # HaGeZi being gone doesn't explain a problem with other lists only.
+  [ "$DIAG" != hagezi ] || [ "$hagezi" = 1 ] || DIAG=ok
+  {
+    diagnosis_text
+    echo "Failed      : $failed of $total lists (details: blocklist.sh feeds)"
+    case "$DIAG" in github|hagezi|tls) [ "$hagezi" = 0 ] || echo "              HaGeZi's official mirrors were tried and failed too." ;; esac
+    [ "$cached" -eq 0 ] || echo "Still active: saved copies of $cached lists, up to ${oldest}h old"
+    [ -z "$missing" ] || echo "Not active  :$missing (never downloaded)" | wrap_report
+    if ads_pending; then
+      if { replacing_adblock && [ -s "$ADS" ]; } || { ! replacing_adblock && [ -n "$(previous_ad_source)" ]; }; then echo "Ad Block    : the previous level stays active"
+      else echo "Ad Block    : UniFi's own list is used until then"; fi
+    fi
+    echo "Next try    : automatically, about every hour"
+    echo "              or now: $BASE_DIR/blocklist.sh update"
+  } > "$PROBLEM"
+  record_failing
+}
+
+# Keep the time of the first failure as long as a list keeps failing the same way.
+record_failing() {
+  local id kind since
+  while read -r id; do
+    [ -n "$id" ] && [ -s "$CACHE_DIR/$id.warning" ] || continue
+    if [ -s "$CACHE_DIR/$id" ]; then kind=cached; else kind=missing; fi
+    since="$(awk -v id="$id" -v kind="$kind" '$1==id && $3==kind {print $2; exit}' "$FAILING" 2>/dev/null)" || since=""
+    past "$since" || since="$(epoch)"
+    echo "$id $since $kind $DIAG"
+  done < <(selected_feeds | sort -u) > "$FAILING.tmp"
+  mv "$FAILING.tmp" "$FAILING"
+}
+epoch() { date +%s; }
+past() { [[ "$1" =~ ^[1-9][0-9]{8,10}$ ]] && [ "$1" -le "$(epoch)" ]; }   # a usable time that isn't in the future
+# Continuation lines line up with the text after the label.
+wrap_report() { fold -s -w 72 | sed '2,$s/^/              /'; }
 
 # CoreDNS writes its pidfile only after it has loaded the lists, so look the
 # process up by name while it is still loading.
@@ -267,13 +491,332 @@ with_lock() {
 
 # Download the sources of the enabled categories (+ LIST_URLS), merge, apply.
 cmd_update() {
-  local tmp id url ad_ids="" lists=0 files=() ad_files=() srcs=() total ids
-  local reporting=1
-  update_stage "Checking release and selected feeds"
+  (
+    flock -n 8 || { log "Another download is running, waiting for it"; flock -w 1800 8; } || { log "ERROR: could not get lock $RUN_LOCK"; exit 1; }
+    update_lists
+  ) 8>"$RUN_LOCK"
+}
+
+# Hourly: download only what failed last time, and touch CoreDNS only if
+# something arrived. Does nothing when all is well or another run is busy.
+remember_selection() {
+  # Addresses of extra lists can contain a token. The record counts only while
+  # $ATTEMPTED exists, so that goes first and comes back last.
+  ( umask 077; for url in "${LIST_URLS[@]}"; do echo "$url"; done > "$ATTEMPTED.urls.tmp" ) \
+    && cp "$ENABLED_FILE" "$ATTEMPTED.tmp" 2>/dev/null \
+    && rm -f "$ATTEMPTED" && mv "$ATTEMPTED.urls.tmp" "$ATTEMPTED.urls" && mv "$ATTEMPTED.tmp" "$ATTEMPTED" && return 0
+  rm -f "$ATTEMPTED" "$ATTEMPTED.urls" "$ATTEMPTED.tmp" "$ATTEMPTED.urls.tmp"
+}
+cmd_retry() {
+  local rc=0
+  # The lock comes first, so that a full update can't change the selection in between.
+  ( flock -n 8 || exit 0; retry_failed ) 8>"$RUN_LOCK" || rc=$?
+  email_check || :
+  return "$rc"
+}
+retry_failed() {
+  local id todo=0
+  # Changes that are saved but not applied yet wait for Apply or the next full update.
+  # Without a complete record of that update there is no retry.
+  [ -f "$ATTEMPTED" ] && [ -f "$ATTEMPTED.urls" ] || return 0
+  local LIST_URLS ENABLED_FILE="$ATTEMPTED"
+  mapfile -t LIST_URLS < "$ATTEMPTED.urls" || return 0
+  for id in $(selected_feeds | sort -u); do [ ! -s "$CACHE_DIR/$id.warning" ] || todo=1; done
+  [ "$todo" = 1 ] || return 0
+  update_lists retry
+}
+
+# --- emails (optional) --------------------------------------------------------
+#
+# Sent through a local service that UniFi's own apps use. It is undocumented and
+# may stop working with any UniFi update, so nothing else depends on it: a failed
+# email is only shown in status. Off unless the owner said yes. At most one email
+# per problem plus one when it is over, one per new version, and never more than
+# EMAIL_DAY in 24 hours or EMAIL_MONTH in 30 days. No names of categories, sites
+# or addresses, because the emails pass through Ubiquiti's servers.
+EMAIL_DAY=3
+EMAIL_MONTH=10
+EMAIL_GIVE_UP=5   # failed attempts in a row, then no more
+
+email_on() { [ "$(cat "$EMAIL_CHOICE" 2>/dev/null)" = yes ]; }
+
+# UniFi account of the gateway's owner, the only recipient.
+email_recipient() {
+  command -v jq >/dev/null || return 0
+  curl -fs --connect-timeout 3 --max-time 5 "$EMAIL_API/users" 2>/dev/null \
+    | jq -r '[.. | objects | select(.role? == "owner" and (.sso_uuid? // "") != "")][0].sso_uuid // empty' 2>/dev/null
+}
+
+# Attempts in the last $1 seconds. Times in the future (the clock was wrong) count too.
+emails_in() {
+  [ -f "$EMAIL_DIR/sent" ] || { echo 0; return; }
+  awk -v t="$(( $(epoch) - $1 ))" '/^[0-9]+$/ && $1 > t {n++} END {print n + 0}' "$EMAIL_DIR/sent"
+}
+
+# Times in the future become now. A damaged record counts as a full day, so
+# automatic emails pause for 24 hours instead of starting from zero.
+tidy_sent() {
+  [ -e "$EMAIL_DIR/sent" ] || return 0
+  awk -v now="$(epoch)" -v day="$EMAIL_DAY" '/^[0-9]+$/ && length($1) == 10 {print ($1 > now ? now : $1); next} {bad=1}
+    END {if (bad || !NR) for (i = 0; i < day; i++) print now}' "$EMAIL_DIR/sent" > "$EMAIL_DIR/sent.tmp" && mv "$EMAIL_DIR/sent.tmp" "$EMAIL_DIR/sent"
+}
+
+# send_email SEVERITY SUBJECT TEXT [manual]. Returns 0 if UniFi accepted it, 1 if
+# not, 2 if a limit is reached, 3 if there was no answer (it may have been sent).
+# Every attempt is written down first; if that isn't possible, nothing is sent.
+send_email() {
+  local day="$EMAIL_DAY" month="$EMAIL_MONTH" to body reply code rc=0
+  [ "${4:-}" != manual ] || { day=$((2 * EMAIL_DAY + 2)); month=$((3 * EMAIL_MONTH)); }
+  mkdir -p "$EMAIL_DIR" && chmod 700 "$EMAIL_DIR" || return 1
+  tidy_sent || return 1
+  [ "$(emails_in 86400)" -lt "$day" ] && [ "$(emails_in 2592000)" -lt "$month" ] || return 2
+  { { [ ! -e "$EMAIL_DIR/sent" ] || tail -n 99 "$EMAIL_DIR/sent"; } && epoch; } > "$EMAIL_DIR/sent.tmp" && mv "$EMAIL_DIR/sent.tmp" "$EMAIL_DIR/sent" || return 1
+  to="$(email_recipient)" || to=""
+  [ -n "$to" ] || return 1
+  # UniFi's general alert layout. It shows the text as one block, so keep texts to two short sentences.
+  body="$(M_TO="$to" M_SEV="$1" M_SUBJECT="[unifi-blocklist] $2" M_TEXT="$3" M_TIME="$(date '+%-d %B %Y, %-I:%M %p')" jq -n \
+    '{message: {to: [{ssoId: env.M_TO}], messageType: "alert", subject: env.M_SUBJECT,
+      vars: {subject: env.M_SUBJECT, body_message: env.M_TEXT, alert_severity: env.M_SEV, time: env.M_TIME}}}')" || return 1
+  reply="$(curl -s --connect-timeout 3 --max-time 40 -w '\n%{http_code}' -H 'Content-Type: application/json' -d @- "$EMAIL_API/cloud/email" 2>/dev/null <<< "$body")" || rc=$?
+  [ "$rc" != 28 ] || return 3
+  [ "$rc" = 0 ] || return 1
+  code="${reply##*$'\n'}"; reply="${reply%$'\n'*}"
+  [[ "$code" == 2* ]] || return 1
+  # Ubiquiti's service reports a status per recipient. With an own mail server UniFi answers without one.
+  [ -z "$reply" ] || jq -e 'if (type == "object") and has("payload") then ([.payload[] | (fromjson? // .) | .status?] | length > 0 and all(. == "sent")) else true end' <<< "$reply" >/dev/null 2>&1
+}
+
+# auto_email MARK-FILE MARK SEVERITY SUBJECT TEXT. The mark says that this was
+# reported (empty = remove the file). It is written before sending and taken back
+# only if UniFi refused, so a crash can lose an email but never repeat one.
+auto_email() {
+  local file="$EMAIL_DIR/$1" mark="$2" old="" before="" n=0 next=0 rc=0 now
+  shift 2
+  now="$(epoch)"
+  email_on || return 2   # may have been switched off during the checks
+  email_failures
+  [ "$n" -lt "$EMAIL_GIVE_UP" ] && [ "$now" -ge "$next" ] || return 2
+  [ ! -f "$file" ] || old="$(cat "$file")"
+  [ ! -f "$EMAIL_DIR/failures" ] || before="$n $next"
+  # Counted as failed until UniFi has accepted it.
+  n=$((n + 1))
+  if [ "$n" -lt 2 ]; then next=$((now + 3000)); else next=$((now + 86400)); fi
+  set_mark "$EMAIL_DIR/failures" "$n $next" && set_mark "$file" "$mark" || return 1
+  send_email "$@" || rc=$?
+  case "$rc" in
+    0) rm -f "$EMAIL_DIR/failures"; return 0 ;;
+    2) set_mark "$file" "$old"; set_mark "$EMAIL_DIR/failures" "$before"; return 2 ;;
+  esac
+  [ "$rc" = 3 ] || set_mark "$file" "$old"
+  log "Email not accepted by UniFi (attempt $n of $EMAIL_GIVE_UP). Blocking isn't affected."
+  [ "$n" -lt "$EMAIL_GIVE_UP" ] || log "No more emails are sent. To try again: $0 email test"
+  return "$rc"
+}
+set_mark() {
+  if [ -z "$2" ]; then rm -f "$1"; else echo "$2" > "$1.tmp" && mv "$1.tmp" "$1"; fi
+}
+# Sets n (failed attempts in a row) and next (no attempt before).
+email_failures() {
+  n=0 next=0
+  [ -f "$EMAIL_DIR/failures" ] || return 0
+  read -r n next < "$EMAIL_DIR/failures" || :
+  [[ "$n" =~ ^[0-9]$ && "$next" =~ ^[0-9]{1,11}$ ]] || { n=$((EMAIL_GIVE_UP - 1)) next=0; }   # damaged: one more attempt
+  [ "$next" -le $(( $(epoch) + 86400 )) ] || next=0   # the clock was wrong
+}
+
+day_of() { date -d "@$1" '+%-d %B'; }
+time_of() { date -d "@$1" '+%-I:%M %p on %-d %B'; }
+
+# Texts. $1 = which one, $2 = since when, $3 = cause or version. Sets SEVERITY, SUBJECT and TEXT.
+email_text() {
+  local cause
+  case "${3:-}" in
+    hagezi) cause="HaGeZi's lists can't be downloaded from GitHub or the backup sites." ;;
+    github) cause="The download from GitHub isn't working." ;;
+    *)      cause="Some lists can't be downloaded." ;;
+  esac
+  SEVERITY=info
+  case "$1" in
+    welcome) SUBJECT="Email alerts are on"
+      TEXT="You'll get an email if blocking needs attention, when it's fixed, and when there's a new version." ;;
+    test) SUBJECT="Test email"
+      TEXT="This is the test you asked for. Your gateway can send you emails." ;;
+    version) SUBJECT="Version $3 is available"
+      TEXT="Nothing changes until you update. To install it, run $BASE_DIR/blocklist.sh upgrade on your gateway." ;;
+    cached) SEVERITY=warning; SUBJECT="Some blocklists not updated since $(day_of "$2")"
+      TEXT="$cause Your gateway keeps using the saved lists and tries again every hour." ;;
+    cached-over) SUBJECT="Blocklists are updating again"
+      TEXT="The download problem that started on $(day_of "$2") is over. You don't need to do anything." ;;
+    missing) SEVERITY=warning; SUBJECT="Some blocklists are missing"
+      TEXT="$cause Part of your blocking isn't active yet, and your gateway tries again every hour." ;;
+    missing-over) SUBJECT="Missing blocklists are now active"
+      TEXT="The lists that were missing since $(day_of "$2") have been downloaded and are in use." ;;
+    filter) SEVERITY=warning; SUBJECT="Blocking may have stopped"
+      TEXT="Check in UniFi that Ad Block is still on for your network. If you turned it off yourself, ignore this email." ;;
+    filter-over) SUBJECT="Blocking works again"
+      TEXT="The problem that started at $(time_of "$2") is over. You don't need to do anything." ;;
+  esac
+}
+
+# ok, bad, or unknown when it can't be tested from here.
+filter_health() {
+  local src want i
+  [ -s "$APPLIED" ] && [ -f "$MERGED" ] && command -v dig >/dev/null || { echo unknown; return; }
+  for i in 1 2 3; do
+    src="$(filter_source_ip)"; want="$(block_address)"
+    if [ -n "$src" ] && ! ip -o addr show | grep -F " inet $src/" >/dev/null; then echo unknown; return; fi
+    if [ -n "$src" ] && [ -n "$want" ] && ipset list dnsfilter 2>/dev/null | sed -n '/Members/,$p' | grep '[0-9]' >/dev/null && filter_ok "$src" "$want"; then echo ok; return; fi
+    [ "$i" = 3 ] || sleep "${HEALTH_PAUSE:-15}"   # it may just be loading a list
+  done
+  echo bad
+}
+
+# Runs every hour. A problem that was reported has a file named after it, with
+# the time it began, until its end was reported.
+email_check() {
+  email_on || return 0
+  ( flock -n 6 || exit 0; email_check_locked ) 6>"$EMAIL_LOCK"
+}
+email_check_locked() {
+  local health since warned kind age ids latest told
+  mkdir -p "$EMAIL_DIR" && chmod 700 "$EMAIL_DIR" || return 0
+
+  # Blocking itself: "since 0" after the first bad check, "since 1" once reported.
+  health="$(filter_health)"
+  since="" warned=""
+  [ ! -f "$EMAIL_DIR/filter" ] || read -r since warned < "$EMAIL_DIR/filter" || :
+  if ! past "$since" || [[ "$warned" != [01] ]]; then rm -f "$EMAIL_DIR/filter"; since="" warned=""; fi
+  if [ "$health" = bad ] && [ -z "$since" ]; then set_mark "$EMAIL_DIR/filter" "$(epoch) 0"; fi
+  if [ "$health" != bad ] && [ "$warned" = 0 ]; then rm -f "$EMAIL_DIR/filter"; fi
+
+  # Without internet nothing can be sent, and that is not UniFi's fault.
+  [[ "$(probe https://1.1.1.1/)" != *" 000" || "$(probe https://8.8.8.8/)" != *" 000" ]] || return 0
+
+  if [ "$health" = bad ] && [ "$warned" = 0 ] && [ $(( $(epoch) - since )) -ge 3000 ]; then
+    email_text filter "$since"
+    auto_email filter "$since 1" "$SEVERITY" "$SUBJECT" "$TEXT"
+  elif [ "$health" = ok ] && [ "$warned" = 1 ]; then
+    email_text filter-over "$since"
+    auto_email filter "" "$SEVERITY" "$SUBJECT" "$TEXT"
+  fi
+
+  for kind in missing cached; do
+    ids="$(failing_now "$kind")"
+    if [ -f "$EMAIL_DIR/$kind" ]; then
+      read -r since told < "$EMAIL_DIR/$kind" || :
+      if ! past "$since"; then rm -f "$EMAIL_DIR/$kind"; continue; fi
+      [ -z "$ids" ] || continue
+      # Over. If the lists were only deselected, there is nothing to tell.
+      case "$(lists_back $told)" in
+        yes) [ "$health" = ok ] || continue   # downloaded, but blocking isn't confirmed right now
+             email_text "$kind-over" "$since"
+             auto_email "$kind" "" "$SEVERITY" "$SUBJECT" "$TEXT" ;;
+        no)  rm -f "$EMAIL_DIR/$kind" ;;
+      esac
+    elif [ -n "$ids" ]; then
+      if [ "$kind" = missing ]; then age=3000; else age=86400; fi
+      since="$(awk '!m || $2 < m {m=$2} END {print m}' <<< "$ids")"
+      past "$since" && [ $(( $(epoch) - since )) -ge "$age" ] || continue
+      email_text "$kind" "$since" "$(awk 'NR==1 {print $4}' <<< "$ids")"
+      auto_email "$kind" "$since $(awk '{print $1}' <<< "$ids" | paste -sd' ' -)" "$SEVERITY" "$SUBJECT" "$TEXT"
+    fi
+  done
+
+  latest="$(cat "$LATEST" 2>/dev/null)" || latest=""
+  told="$(cat "$EMAIL_DIR/version" 2>/dev/null)" || told=""
+  [[ "$told" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || told=0.0.0
+  if [ "$UPDATE_CHECK" = 1 ] && [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_gt "$latest" "$VERSION" && version_gt "$latest" "$told"; then
+    email_text version "" "$latest"
+    auto_email version "$latest" "$SEVERITY" "$SUBJECT" "$TEXT"
+  fi
+  return 0
+}
+# Lines of $FAILING of one kind, only for lists that are still selected.
+failing_now() {
+  [ -s "$FAILING" ] || return 0
+  selected_feeds | awk -v k="$1" 'NR==FNR {sel[$1]=1; next} $3==k && ($1 in sel)' - "$FAILING"
+}
+# yes = all of these lists that are still selected are in use again, wait = one
+# isn't applied (yet), no = none of them is selected any more.
+lists_back() {
+  local id answer=no
+  for id in "$@"; do
+    selected_feeds | grep -xF -- "$id" >/dev/null || continue
+    answer=yes
+    [ -s "$CACHE_DIR/$id" ] && [ ! -s "$CACHE_DIR/$id.warning" ] && [ -f "$ACTIVE_SINCE" ] && ! [ "$CACHE_DIR/$id" -nt "$ACTIVE_SINCE" ] || { echo wait; return; }
+  done
+  echo "$answer"
+}
+
+email_state() {
+  local n next
+  if ! email_on; then echo "off"; return; fi
+  email_failures
+  if [ "$n" -ge "$EMAIL_GIVE_UP" ]; then echo "stopped, UniFi doesn't accept them any more"
+  elif [ "$n" -gt 0 ]; then echo "on, but UniFi didn't accept the last one"
+  else echo "on"; fi
+}
+
+cmd_email() {
+  local what rc=0 choice=""
+  case "${1:-}" in
+    on|test)
+      [ "$1" = test ] && what=test || what=welcome
+      email_text "$what"
+      [ "$1" = test ] || choice=yes
+      ( flock -w 90 6 || exit 4
+        [ -n "$(email_recipient)" ] || exit 5
+        send_email "$SEVERITY" "$SUBJECT" "$TEXT" manual || rc=$?
+        [ "$rc" != 0 ] || rm -f "$EMAIL_DIR/failures"
+        case "$rc" in 0|3) [ -z "$choice" ] || echo "$choice" > "$EMAIL_CHOICE" ;; esac
+        exit "$rc" ) 6>"$EMAIL_LOCK" || rc=$?
+      case "$rc" in
+        0) echo "Email sent to the UniFi account of this gateway's owner. It should arrive within"
+           echo "a few minutes. If it doesn't, check the spam folder." ;;
+        3) echo "UniFi didn't confirm the email. If it doesn't arrive within a few minutes, try:"
+           echo "$0 email test" ;;
+        5) echo "Emails can't be sent from this gateway: UniFi's email service or the owner's"
+           echo "UniFi account wasn't found. Blocking isn't affected."; return 1 ;;
+        4) echo "Another email is being sent. Try again in a few minutes."; return 1 ;;
+        2) echo "Too many emails in a short time. Try again tomorrow."; return 1 ;;
+        *) echo "UniFi didn't accept the email. Blocking isn't affected."; return 1 ;;
+      esac ;;
+    off) ( flock 6; echo no > "$EMAIL_CHOICE" ) 6>"$EMAIL_LOCK"; echo "Emails are off." ;;
+    "")  echo "Emails: $(email_state)"
+         echo "Change it with: $0 email on | off | test" ;;
+    *)   echo "Usage: $0 email [on|off|test]"; return 1 ;;
+  esac
+}
+
+# Asked once, by the installer. No answer (or no terminal) leaves it off and unasked.
+ask_email() {
+  local answer=""
+  [ ! -f "$EMAIL_CHOICE" ] && { : < /dev/tty; } 2>/dev/null || return 0
+  [ -n "$(email_recipient)" ] || return 0
+  echo
+  echo "Email alerts (optional): unifi-blocklist can email this gateway's owner when"
+  echo "blocking needs attention, when it's fixed, and when a new version is out. They"
+  echo "are sent through UniFi, so they look like they come from UniFi."
+  read -r -t 120 -p "Turn on email alerts? [y/N] " answer < /dev/tty || { echo; return 0; }
+  case "$answer" in [Yy]*) cmd_email on || echo no > "$EMAIL_CHOICE" ;; *) cmd_email off ;; esac
+}
+
+fetch_or_keep() {
+  # A retry only fetches what failed, or what has no saved copy any more.
+  if [ "$mode" = retry ] && [ ! -s "$CACHE_DIR/$1.warning" ] && [ -s "$CACHE_DIR/$1" ]; then return 0; fi
+  fetch_source "$@"
+}
+
+update_lists() {
+  local tmp id url ad_ids="" lists=0 files=() ad_files=() srcs=() total ids prev
+  local reporting=1 mode="${1:-full}" fetched=0
+  update_stage "Checking selected feeds"
+  grep -q '^C|' "$CATALOG" 2>/dev/null || { log "ERROR: can't read $CATALOG, nothing changed. Run the installer again."; return 1; }
   mkdir -p "$CACHE_DIR"
-  check_for_update
+  # Work from the recorded selection, so that what gets applied is always what was recorded.
+  if [ "$mode" != retry ] && remember_selection; then local ENABLED_FILE="$ATTEMPTED"; fi
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
+  trap 'rm -rf "$tmp"; trap - RETURN' RETURN
   # The Ad Block level goes into UniFi's Ad Block list instead of the block list.
   replacing_adblock && ad_ids=" $(enabled_sources ads | paste -sd' ') "
   ids="$(enabled_sources)"
@@ -283,8 +826,16 @@ cmd_update() {
     [ -n "$url" ] || { log "WARNING: unknown source $id in catalog"; continue; }
     lists=$((lists + 1))
     update_stage "Feed $lists/$total  $id"
-    if ! fetch_source "$id" "$url" "$tmp"; then
-      log "ERROR: no copy of $id available, skipping it"
+    if ! fetch_or_keep "$id" "$url" "$tmp"; then
+      # A new Ad Block level that can't be downloaded doesn't switch off the previous one.
+      prev=""
+      if [ -z "$ad_ids" ] && enabled_sources ads | grep -qxF "$id"; then prev="$(previous_ad_source)"; fi
+      if [ -n "$prev" ]; then
+        log "Keeping the previous Ad Block level until $id can be downloaded"
+        files+=("$CACHE_DIR/$prev"); srcs+=("$prev")
+      else
+        log "ERROR: no copy of $id available, skipping it"
+      fi
     elif [[ "$ad_ids" == *" $id "* ]]; then
       ad_files+=("$CACHE_DIR/$id")
     else
@@ -296,22 +847,42 @@ cmd_update() {
     id="$(extra_id "$url")"
     lists=$((lists + 1))
     update_stage "Feed $lists/$total  $id"
-    if fetch_source "$id" "$url" "$tmp"; then files+=("$CACHE_DIR/$id"); srcs+=("$id|$url"); else log "ERROR: no copy of $url available, skipping it"; fi
+    if fetch_or_keep "$id" "$url" "$tmp"; then files+=("$CACHE_DIR/$id"); srcs+=("$id|$url"); else log "ERROR: no copy of $id available, skipping it"; fi
   done
+  write_report
+  # By hand, show the report. In the journal one line is enough: the caller shows the rest.
+  if [ -s "$PROBLEM" ]; then
+    if [ -z "${INVOCATION_ID:-}" ]; then echo; cat "$PROBLEM"; echo; else log "Some lists could not be downloaded, see: $0 status"; fi
+  fi
+  if [ "$mode" = retry ]; then
+    [ "$fetched" -gt 0 ] || return 0
+    log "$fetched lists that failed before could be downloaded now"
+  elif [ "$OFFLINE" = 0 ]; then
+    check_for_update
+  fi
   if [ "$lists" -gt 0 ] && [ $((${#files[@]} + ${#ad_files[@]})) -eq 0 ]; then
-    log "ERROR: none of the selected lists could be downloaded, keeping previous list"
+    if [ -f "$MERGED" ]; then log "ERROR: none of the selected lists could be downloaded, keeping the previous ones"
+    else log "ERROR: none of the selected lists could be downloaded, UniFi's own filter is unchanged"; fi
+    if [ -n "${ad_ids// /}" ] && [ -f "$MERGED" ] && [ ! -s "$ADS" ]; then with_lock use_unifi_adblock; fi
     return 1
   fi
   [ -f "$CUSTOM_BLOCK_FILE" ] && normalise < "$CUSTOM_BLOCK_FILE" > "$tmp/custom" && files+=("$tmp/custom") && srcs+=("custom")
   update_stage "Merging and checking lists"
-  with_lock merge_and_apply
+  with_lock merge_and_apply || return $?
+  # Not if filtering is off or CoreDNS isn't running: then nothing is loaded yet.
+  if [ "$(list_sum)" = "$(cat "$APPLIED" 2>/dev/null)" ]; then touch "$ACTIVE_SINCE"; fi
+  return 0
 }
 
-# Second half of cmd_update, under the lock: uses its tmp, lists, files, ad_files and srcs.
+# Second half of update_lists, under the lock: uses its tmp, lists, files, ad_files, ad_ids and srcs.
 merge_and_apply() {
-  local n n_ads
+  local n n_ads changed=1
   if [ ${#files[@]} -gt 0 ]; then sort -u "${files[@]}" > "$tmp/merged"; else : > "$tmp/merged"; fi
   if [ ${#ad_files[@]} -gt 0 ]; then sort -u "${ad_files[@]}" > "$tmp/ads"; else : > "$tmp/ads"; fi
+  if [ ${#ad_files[@]} -eq 0 ] && [ -n "${ad_ids// /}" ] && [ -s "$ADS" ]; then
+    cp "$ADS" "$tmp/ads" || return 1
+    log "Keeping the previous Ad Block level until the selected one can be downloaded"
+  fi
   n=$(wc -l < "$tmp/merged"); n_ads=$(wc -l < "$tmp/ads")
   # The lower bound guards against truncated downloads; custom domains alone can be any size.
   if { [ "$lists" -gt 0 ] && [ $((n + n_ads)) -lt "$MIN_ENTRIES" ]; } || [ $((n + n_ads)) -gt "$MAX_ENTRIES" ]; then
@@ -321,14 +892,17 @@ merge_and_apply() {
   [ $((n + n_ads)) -eq 0 ] && log "Nothing selected: only UniFi's own block list entries will be active"
   printf '%s\n' "${srcs[@]}" | grep . > "$MERGED_SOURCES"
   if [ -f "$MERGED" ] && cmp -s "$tmp/merged" "$MERGED" && cmp -s "$tmp/ads" "$ADS"; then
-    if [ "$(list_sum)" = "$(cat "$APPLIED" 2>/dev/null)" ]; then
-      log "List unchanged ($n domains + $n_ads Ad Block)"
-      build_blockpage
-      return 0
-    fi
+    changed=0
   else
     mv "$tmp/merged" "$MERGED" && mv "$tmp/ads" "$ADS" || { log "ERROR: could not write $MERGED / $ADS"; return 1; }
     log "Downloaded new list: $n domains + $n_ads Ad Block"
+  fi
+  # Only now: the watcher goes by this, together with the lists.
+  if [ "$n_ads" -eq 0 ] && [ -n "${ad_ids// /}" ]; then touch "$ADS_FALLBACK" || return 1; else rm -f "$ADS_FALLBACK"; fi
+  if [ "$changed" = 0 ] && [ "$(list_sum)" = "$(cat "$APPLIED" 2>/dev/null)" ] && right_ad_list; then
+    log "List unchanged ($n domains + $n_ads Ad Block)"
+    build_blockpage
+    return 0
   fi
   apply_now force
 }
@@ -369,7 +943,9 @@ apply_locked() {
     rm -f "$tmp"; log "ERROR: could not write $TARGET (${err:-unknown error}), previous list left in place"; return 3
   fi
   log "Applied $(wc -l < "$MERGED") domains (+$(grep -c . "$UI_LIST") from UniFi UI) to $TARGET"
-  if replacing_adblock; then
+  if replacing_adblock && ads_missing; then
+    keep_unifi_adblock || { rollback_target; return 3; }
+  elif replacing_adblock; then
     load_unifi_adblock || { rollback_files; return 3; }
   else
     release_unifi_adblock
@@ -391,13 +967,21 @@ rollback() {
 }
 
 rollback_files() {
+  rollback_target || return 1
+  # No earlier replacement to go back to: give UniFi its own Ad Block list back.
+  if [ -f "$ADS_PREV" ]; then cp "$ADS_PREV" "$ADS_DIR/content_filtering_list_01.csv"
+  elif [ "$FROM_FALLBACK" = 1 ]; then touch "$ADS_FALLBACK" && keep_unifi_adblock || return 1
+  else release_unifi_adblock; fi
+  return 0
+}
+
+FROM_FALLBACK=0
+# The block file only.
+rollback_target() {
   local tmp
   tmp="$(mktemp "$(dirname "$TARGET")/.domainlist_0.XXXXXX")" || return 1
   if [ -f "$PREVIOUS" ]; then cp "$PREVIOUS" "$tmp"; else cp "$UI_LIST" "$tmp"; fi
   chmod 644 "$tmp" && mv "$tmp" "$TARGET" || { rm -f "$tmp"; log "ERROR: could not restore $TARGET"; return 1; }
-  # No earlier replacement to go back to: give UniFi its own Ad Block list back.
-  if [ -f "$ADS_PREV" ]; then cp "$ADS_PREV" "$ADS_DIR/content_filtering_list_01.csv"; else release_unifi_adblock; fi
-  return 0
 }
 
 # --- UniFi's Ad Block list ----------------------------------------------------
@@ -412,6 +996,37 @@ rollback_files() {
 
 replacing_adblock() { [ "${REPLACE_UNIFI_ADBLOCK:-0}" = 1 ] && [ -d "$UNIFI_LIST_DIR" ] && [ -d "$UNIFI_UPDATER_TMP" ]; }
 adblock_mounted() { mountpoint -q "$UNIFI_LIST_DIR" && mountpoint -q "$UNIFI_UPDATER_TMP"; }
+# A level is selected, but none of its lists has been downloaded yet.
+ads_pending() {
+  local id ids
+  ids="$(enabled_sources ads)"
+  [ -n "$ids" ] || return 1
+  for id in $ids; do [ ! -s "$CACHE_DIR/$id" ] || return 1; done
+}
+# There was no previous level to keep either. An empty replacement would then
+# switch ad blocking off, so UniFi's own list stays in use. (No level selected is
+# different: the empty replacement is what was asked for.) Decided together with
+# the merged lists, so a download that isn't applied yet changes nothing here.
+ads_missing() { [ -e "$ADS_FALLBACK" ]; }
+# CoreDNS was started with the Ad Block list that belongs to the current state.
+right_ad_list() {
+  replacing_adblock || return 0
+  if ads_missing; then ! mountpoint -q "$UNIFI_LIST_DIR" && mountpoint -q "$UNIFI_UPDATER_TMP"; else adblock_mounted; fi
+}
+# Under the lock: another run may have put it right in the meantime.
+repair_ad_list() { right_ad_list || apply_now force; }
+# Under the lock: no list at all arrived, and ad blocking was switched off before.
+use_unifi_adblock() {
+  touch "$ADS_FALLBACK" || return 1
+  right_ad_list || apply_now force
+}
+# Ad Block source in the applied block list (REPLACE_UNIFI_ADBLOCK=0) that still has a cached copy.
+previous_ad_source() {
+  local id
+  while read -r id; do
+    if [ -s "$CACHE_DIR/$id" ] && awk -F'|' -v g="$EXCLUSIVE_GROUP" -v id="$id" '$1=="C" && $2==g && $5==id {f=1} END{exit !f}' "$CATALOG"; then echo "$id"; return 0; fi
+  done < <(cat "$MERGED_SOURCES" 2>/dev/null)
+}
 
 ro_mount() {
   mountpoint -q "$2" && return 0
@@ -431,7 +1046,12 @@ load_unifi_adblock() {
         | awk -F, 'NF == 3 && $1 != "category" && $1 != "ADVERTISEMENT"' > "$UNIFI_OTHER.tmp" && mv "$UNIFI_OTHER.tmp" "$UNIFI_OTHER"; } \
       || { log "ERROR: could not read UniFi's Ad Block list in $UNIFI_LIST_DIR"; return 1; }
   fi
-  rm -f "$ADS_PREV"; [ -f "$csv" ] && cp "$csv" "$ADS_PREV"
+  rm -f "$ADS_PREV"
+  # UniFi's list was only standing in, with its updater blocked: a rollback goes back to that.
+  FROM_FALLBACK=0
+  if ! mountpoint -q "$UNIFI_LIST_DIR" && mountpoint -q "$UNIFI_UPDATER_TMP"; then FROM_FALLBACK=1; fi
+  # Only a list that is in use now is worth going back to.
+  if mountpoint -q "$UNIFI_LIST_DIR" && [ -f "$csv" ]; then cp "$csv" "$ADS_PREV"; fi
   # domain_zone rows also cover subdomains, like the block list (UniFi's own rows are exact names).
   tmp="$(mktemp "$ADS_DIR/.list.XXXXXX")" || return 1
   if ! { echo "category,host,type"; cat "$UNIFI_OTHER"; echo "ADVERTISEMENT,$AD_SENTINEL,domain_zone"
@@ -445,6 +1065,18 @@ load_unifi_adblock() {
 }
 
 # Give UniFi its own Ad Block list and updater back. CoreDNS picks the list up at its next start.
+# Use UniFi's own list for now. Its updater stays blocked: its in-place reload
+# could exceed the memory limit next to our lists.
+keep_unifi_adblock() {
+  # First, so that the watcher tries again if a mount fails.
+  touch "$ADS_MOUNTED"
+  mkdir -p "$UPDATER_BLOCK_DIR" || return 1
+  if mountpoint -q "$UNIFI_LIST_DIR"; then umount "$UNIFI_LIST_DIR" || { log "ERROR: could not unmount $UNIFI_LIST_DIR"; return 1; }; fi
+  rm -f "$ADS_PREV"
+  ro_mount "$UPDATER_BLOCK_DIR" "$UNIFI_UPDATER_TMP" || return 1
+  log "UniFi's own Ad Block list stays in use until the selected level can be downloaded"
+}
+
 release_unifi_adblock() {
   if mountpoint -q "$UNIFI_LIST_DIR"; then
     umount "$UNIFI_LIST_DIR" && log "UniFi's own Ad Block list is back" || log "ERROR: could not unmount $UNIFI_LIST_DIR"
@@ -506,7 +1138,7 @@ blockpage_meta() {
       printf "{\"updated\":%s,\"shards\":%d,\"chars\":%s,\"sources\":{", js(updated), shards, js(chars)
       printf "\"ui\":{\"name\":\"UniFi block list\",\"categories\":[]},\"custom\":{\"name\":%s,\"categories\":[]}", js(custom)
       for (i = 1; i <= ns; i++) if (order[i] in cats) printf ",%s:{\"name\":%s,\"categories\":[%s]}", js(order[i]), js(name[order[i]]), cats[order[i]]
-      for (i = 1; i <= ne; i++) { split(extra[i], e, "|"); printf ",%s:{\"name\":%s,\"categories\":[]}", js(e[1]), js(e[2]) }
+      for (i = 1; i <= ne; i++) { split(extra[i], e, "|"); sub(/^[a-z]+:\/\//, "", e[2]); sub(/[\/?#].*/, "", e[2]); sub(/.*@/, "", e[2]); printf ",%s:{\"name\":%s,\"categories\":[]}", js(e[1]), js(e[2]) }
       print "}}"
     }' "$CATALOG" "$MERGED_SOURCES"
 }
@@ -579,13 +1211,15 @@ cmd_watch() {
     # shellcheck source=/dev/null
     [ -f "$CONF_FILE" ] && . "$CONF_FILE"
     rc=""
-    if [ -f "$TARGET" ] && ! grep -qxF "$SENTINEL" "$TARGET"; then
+    if [ ! -f "$MERGED" ]; then
+      :   # nothing downloaded yet, the update applies the first list
+    elif [ -f "$TARGET" ] && ! grep -qxF "$SENTINEL" "$TARGET"; then
       log "Block list was regenerated by UniFi, re-applying"
       cmd_apply; rc=$?
-    elif [ -f "$TARGET" ] && [ -f "$ADS_MOUNTED" ] && replacing_adblock && ! adblock_mounted; then
+    elif [ -f "$TARGET" ] && [ -f "$ADS_MOUNTED" ] && ! right_ad_list; then
       # Only mounts we had in place; turning the setting on or off is for 'update'.
-      log "UniFi's Ad Block list isn't replaced any more (it was unmounted), re-applying"
-      cmd_apply force; rc=$?
+      log "The Ad Block list isn't the selected one any more (mounts changed), re-applying"
+      with_lock repair_ad_list; rc=$?
     fi
     # The block page doesn't need CoreDNS: just mount it again (after a reboot, for example).
     if [ -z "$rc" ] && [ -f "$BP_MOUNTED" ] && blockpage_wanted && ! mountpoint -q "$LIGHTTPD_WWW"; then
@@ -627,6 +1261,7 @@ last_update() {
   result="$(systemctl show unifi-blocklist-update.service -p Result --value 2>/dev/null)"
   [ -n "$when" ] || { echo "not since boot"; return; }
   when="$(date -d "$when" '+%F %H:%M' 2>/dev/null || echo "$when")"
+  [ -s "$PROBLEM" ] && { [ "$result" = success ] || [ ! -f "$MERGED" ]; } && { echo "$when (finished, but downloads failed)"; return; }
   [ "$result" = success ] && echo "$when (ok)" || echo "$when (failed, see: grep unifi-blocklist /var/log/messages)"
 }
 
@@ -651,13 +1286,14 @@ selected_feeds() {
 }
 
 cmd_feeds() {
-  local now id cache age note stamp total=0 warnings=0
+  local now id cache age note stamp mirror total=0 warnings=0 mirrored=0
   now=$(date +%s)
   while read -r id; do
     [ -n "$id" ] || continue
     cache="$CACHE_DIR/$id"
     total=$((total + 1))
     note=""
+    mirror=""
     age="-"
     if [ -s "$cache" ] && stamp=$(stat -c %Y "$cache" 2>/dev/null); then
       age=$(( (now - stamp) / 3600 ))
@@ -666,17 +1302,18 @@ cmd_feeds() {
       if [ -s "$cache.warning" ]; then
         note="${note:+$note, }using cache: $(cat "$cache.warning")"
       fi
+      [ ! -s "$cache.mirror" ] || { mirror=" (from the $(cat "$cache.mirror"))"; mirrored=$((mirrored + 1)); }
     else
       note="no cache"
       [ ! -s "$cache.warning" ] || note="$note: $(cat "$cache.warning")"
     fi
     [ -z "$note" ] || warnings=$((warnings + 1))
     if [ "${1:-}" != summary ]; then
-      printf '%-20s %5s  %s\n' "$id" "$age" "${note:-ok}"
+      printf '%-20s %5s  %s\n' "$id" "$age" "${note:-ok}$mirror"
     fi
   done < <(selected_feeds | sort -u)
   if [ "${1:-}" = summary ]; then
-    echo "Feeds       : $total selected, $warnings warnings$( [ "$warnings" -gt 0 ] && echo ' (run: blocklist.sh feeds)')"
+    echo "Feeds       : $total selected, $warnings warnings$( [ "$mirrored" -gt 0 ] && echo ", $mirrored from a mirror")$( [ "$warnings" -gt 0 ] && echo ' (run: blocklist.sh feeds)')"
   fi
 }
 
@@ -705,10 +1342,14 @@ cmd_status() {
   else
     echo "Domains     : none downloaded yet"
   fi
-  if adblock_mounted && [ -s "$ADS" ]; then
+  if adblock_mounted && [ -s "$ADS" ] && ads_pending; then
+    echo "Ad Block    : previous level (the selected one isn't downloaded yet)"
+  elif adblock_mounted && [ -s "$ADS" ]; then
     echo "Ad Block    : selected level replaces UniFi's own list"
   elif adblock_mounted; then
     echo "Ad Block    : off (no level selected, UniFi's own list isn't used either)"
+  elif replacing_adblock && ads_missing; then
+    echo "Ad Block    : UniFi's own list, until the selected level is downloaded"
   elif [ "${REPLACE_UNIFI_ADBLOCK:-0}" = 1 ]; then
     echo "Ad Block    : UniFi's own list (replacement not loaded yet)"
   else
@@ -721,10 +1362,12 @@ cmd_status() {
   else
     echo "Block page  : UniFi's own page (BLOCK_PAGE=0)"
   fi
-  if ! [ -f "$TARGET" ] || ! grep -qxF "$SENTINEL" "$TARGET"; then
+  if [ ! -f "$MERGED" ]; then
+    echo "Applied     : NO, no lists yet (UniFi's own filter is unchanged)"
+  elif ! [ -f "$TARGET" ] || ! grep -qxF "$SENTINEL" "$TARGET"; then
     echo "Applied     : NO"
   elif [ -f "$MERGED" ] && [ "$(list_sum)" = "$(cat "$APPLIED" 2>/dev/null)" ] \
-       && { ! replacing_adblock || ! [ -f "$ADS" ] || adblock_mounted; }; then
+       && { ! replacing_adblock || ! [ -f "$ADS" ] || ads_missing || adblock_mounted; }; then
     echo "Applied     : yes"
   else
     echo "Applied     : pending (last apply failed or still running)"
@@ -734,29 +1377,44 @@ cmd_status() {
   systemctl is-active --quiet unifi-blocklist-watch.service && echo "Watcher     : running" || echo "Watcher     : stopped"
   echo "Last run    : $(last_update)"
   cmd_feeds summary
+  [ ! -s "$PROBLEM" ] || cat "$PROBLEM"
   IFS='|' read -r next left <<< "$(next_update)"
   echo "Next update : ${next:-timer not running}${left:+ (in $left)}"
+  echo "Emails      : $(email_state)"
 }
 
 # Units are copied (not symlinked) into /etc so systemd can read them at early
 # boot; /etc/systemd/system survives firmware updates on UniFi OS.
 cmd_install() {
-  local u
+  local u rc=0
   cmd_check || { echo; echo "Compatibility check failed, not installing. See the hints above."; return 1; }
   chmod +x "$BASE_DIR/blocklist.sh"
   [ -f "$CONF_FILE" ] || cp "$BASE_DIR/blocklist.conf.example" "$CONF_FILE"
   [ -f "$ENABLED_FILE" ] || save_enabled $DEFAULT_CATEGORIES
-  for u in unifi-blocklist-watch.service unifi-blocklist-update.service unifi-blocklist-update.timer; do
-    sed "s#@BASE_DIR@#${BASE_DIR}#g" "$BASE_DIR/systemd/$u" > "$SYSTEMD_DIR/$u"
+  for u in $UNITS; do
+    [ -s "$BASE_DIR/systemd/$u" ] && sed "s#@BASE_DIR@#${BASE_DIR}#g" "$BASE_DIR/systemd/$u" > "$SYSTEMD_DIR/$u" \
+      || { echo "Could not install the service $u. Run the installer again."; return 1; }
   done
-  systemctl daemon-reload
-  systemctl enable unifi-blocklist-watch.service unifi-blocklist-update.timer
-  systemctl restart unifi-blocklist-watch.service
-  systemctl start unifi-blocklist-update.timer
+  # The timers before the download, during which the user may disconnect. If the
+  # retry fires at once, the download lock keeps the two apart.
+  systemctl daemon-reload \
+    && systemctl enable unifi-blocklist-watch.service unifi-blocklist-update.timer unifi-blocklist-retry.timer \
+    && systemctl restart unifi-blocklist-watch.service \
+    && systemctl start unifi-blocklist-update.timer unifi-blocklist-retry.timer \
+    || { echo; echo "Could not start the background services. Run the installer again, or see: journalctl -n 30"; return 1; }
   echo
-  run_update_detached || return 1
+  run_update_detached quiet || rc=1
+  if [ "$rc" -ne 0 ]; then
+    # Without any list source the installation is still complete: the retry gets the lists later.
+    [ -s "$PROBLEM" ] && [ ! -f "$MERGED" ] || return 1
+    echo
+    echo "Installed, but no blocklists are active yet because they can't be downloaded."
+    echo "UniFi's own filter keeps working. The lists are added automatically as soon as"
+    echo "they can be downloaded. You don't have to install again."
+  fi
   echo
   cmd_status
+  ask_email
 }
 
 # Read-only compatibility check: does this gateway use the same filtering engine?
@@ -804,6 +1462,15 @@ cmd_check() {
   [ "$mem" -ge 300 ] && pass "memory available: ${mem} MB" \
     || warn "only ${mem} MB memory available" "Choose fewer/smaller categories, or lower MAX_ENTRIES in blocklist.conf."
   command -v dialog >/dev/null && pass "dialog present (menu available)" || warn "dialog not installed" "The menu won't work; use the categories/enable/disable commands instead."
+  diagnose
+  if [ "$DIAG" = ok ]; then
+    pass "list sources answer (GitHub, HaGeZi)"
+  else
+    warn "problem with the list sources" "This doesn't affect compatibility. Lists are downloaded once it's solved."
+    diagnosis_text | sed 's/^/         /'
+    [ "$DIAG" != hagezi ] || echo "         HaGeZi's official mirrors are used instead, if they answer."
+  fi
+  DIAG=""
   echo
   [ $ok = 0 ] && echo "Result: compatible." || echo "Result: NOT compatible (see FAIL lines)."
   return $ok
@@ -811,9 +1478,9 @@ cmd_check() {
 
 cmd_uninstall() {
   local u
-  systemctl disable --now unifi-blocklist-watch.service unifi-blocklist-update.timer 2>/dev/null
-  systemctl stop unifi-blocklist-update.service 2>/dev/null
-  for u in unifi-blocklist-watch.service unifi-blocklist-update.service unifi-blocklist-update.timer; do
+  systemctl disable --now unifi-blocklist-watch.service unifi-blocklist-update.timer unifi-blocklist-retry.timer 2>/dev/null
+  systemctl stop unifi-blocklist-update.service unifi-blocklist-retry.service 2>/dev/null
+  for u in $UNITS; do
     rm -f "$SYSTEMD_DIR/$u"
   done
   systemctl daemon-reload
@@ -998,10 +1665,21 @@ run_update_detached() {
   [ ! -t 1 ] || echo
   journalctl -u "$unit" --since "$since" -o cat --no-pager | grep -v '^20' || :
   if [ "$rc" -ne 0 ]; then
-    echo "Refresh failed. See journalctl -u $unit -n 30"
-    return "$rc"
+    if [ -s "$PROBLEM" ] && [ ! -f "$MERGED" ]; then echo "Refresh finished without any lists."
+    else echo "Refresh failed. See journalctl -u $unit -n 30"; fi
+  else
+    echo "Refresh finished in $((SECONDS - start))s."
   fi
-  echo "Refresh finished in $((SECONDS - start))s."
+  if [ "${1:-}" != quiet ] && [ -s "$PROBLEM" ]; then echo; cat "$PROBLEM"; fi
+  return "$rc"
+}
+
+# Dialog height for a text, limited to the terminal (longer text scrolls).
+box_height() {
+  local h=$(( $(wc -l <<< "$1") + 4 )) rows
+  rows="$(tput lines 2>/dev/null)" || rows=24
+  [ "$h" -le $((rows - 1)) ] || h=$((rows - 1))
+  echo "$h"
 }
 
 # Text UI (dialog): one checklist per UniFi category group.
@@ -1009,8 +1687,8 @@ cmd_menu() {
   command -v dialog >/dev/null || { echo "dialog not installed, use: $0 categories / enable / disable"; return 1; }
   local groups=() choice g i items na picked current dirty=0 keys saved kind hint notice sel
   # One character per group: dialog jumps to the next tag starting with the typed key,
-  # so "1" and "10" would clash. A, L, S, U and Q are taken by the other menu entries.
-  local tags="1234567890BCDEFGHIJKMNOPRTVWXYZ"
+  # so "1" and "10" would clash. A, L, S, E, U and Q are taken by the other menu entries.
+  local tags="1234567890BCDFGHIJKMNOPRTVWXYZ"
   mapfile -t groups < <(awk -F'|' '$1=="C" && !seen[$2]++ {print $2}' "$CATALOG")
   keys="$(enabled_keys | grep -v '^$' | sort -u)"; saved="$keys"
 
@@ -1023,18 +1701,23 @@ cmd_menu() {
       on=$(awk -F'|' -v g="$g" '$1=="C" && $2==g {print $3}' "$CATALOG" | grep -cxF -f <(echo "$keys") || true)
       menu+=("${tags:i:1}" "$(printf '%-34s %2s/%-2s on' "$g" "$on" "$total")")
     done
-    menu+=("" "" "A" "Apply now (download lists + reload)" "L" "Look up why a domain is blocked" "S" "Status" "U" "Check for updates and read release notes" "Q" "Quit$( [ $dirty = 1 ] && echo ' (unsaved changes)')")
+    menu+=("" "" "A" "Apply now (download lists + reload)" "L" "Look up why a domain is blocked" "S" "Status" "E" "Email alerts: $(email_state)" "U" "Check for updates and read release notes" "Q" "Quit$( [ $dirty = 1 ] && echo ' (unsaved changes)')")
 
     notice="$(update_notice)"
     choice=$(dialog --clear --title "unifi-blocklist $VERSION" --cancel-label "Quit" \
       --menu "UniFi content filter categories backed by free lists.\nChanges are saved when you leave a group; Apply downloads and reloads.${notice:+\n\nNote: ${notice}.}" \
-      25 72 17 "${menu[@]}" 3>&1 1>&2 2>&3) || choice=Q
+      26 72 18 "${menu[@]}" 3>&1 1>&2 2>&3) || choice=Q
 
     case "$choice" in
       "") continue ;;
       A)
         save_enabled $keys; saved="$keys"; dirty=0; clear
         run_update_detached; echo; read -rp "Press Enter to return to the menu" _ ;;
+      E)
+        sel=$(dialog --title "Email alerts" --menu "Emails this gateway's owner through UniFi when blocking needs attention, when it's fixed, and when a new version is out.\n\nNow: $(email_state)" 15 72 3 \
+          on "Turn on and send a welcome email" off "Turn off" test "Send a test email" 3>&1 1>&2 2>&3) || continue
+        sel="$(cmd_email "$sel" 2>&1)"
+        dialog --title "Email alerts" --cr-wrap --no-collapse --msgbox "$sel" "$(box_height "$sel")" 86 ;;
       U)
         clear
         cmd_check_update
@@ -1048,7 +1731,7 @@ cmd_menu() {
       S)
         sel="$(cmd_status 2>&1)"
         [ $dirty = 1 ] && sel="$sel"$'\n\n'"Unsaved     : $(paste -sd' ' <<< "$keys" | wrap_list)"
-        dialog --title "Status" --cr-wrap --no-collapse --msgbox "$sel" $(( $(wc -l <<< "$sel") + 4 )) 76 ;;
+        dialog --title "Status" --cr-wrap --no-collapse --msgbox "$sel" "$(box_height "$sel")" 76 ;;
       Q)
         if [ $dirty = 1 ] && dialog --yesno "Apply the changed categories now?\n(downloads lists and reloads CoreDNS, DNS pauses ~10-20 s)" 8 66; then
           save_enabled $keys; clear; run_update_detached
@@ -1104,9 +1787,11 @@ Categories
   disable KEY...      Turn categories off
 
 Maintenance
-  check               Check that this gateway is compatible (changes nothing)
+  check               Check this gateway and the list sources (changes nothing)
+  retry               Download only the lists that failed last time (runs hourly)
   apply               Load the downloaded list again (DNS pauses ~10 s)
   check-update        Check GitHub and read release notes without installing
+  email [on|off|test] Email alerts for problems and new versions (off by default)
   upgrade [--force]   Install the newest release, keeping your settings
   version             Show the installed version
   install             Set up the background services
@@ -1125,6 +1810,8 @@ case "${1:-}" in
   install)    cmd_install ;;
   uninstall)  cmd_uninstall ;;
   update)     cmd_update ;;
+  retry)      cmd_retry ;;
+  email)      shift; cmd_email "$@" ;;
   apply)      cmd_apply force ;;
   watch)      cmd_watch ;;
   status)     cmd_status ;;

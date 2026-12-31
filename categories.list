@@ -5,6 +5,7 @@
 # free lists instead of the paid Proofpoint/Cloudflare database.
 #
 # S|<source id>|<url>|<name>                  a downloadable list (name shown on the block page)
+# M|<url prefix>|<mirror prefix>|<name>      a mirror, used only when the download from <url prefix> fails
 # C|<group>|<KEY>|<label>|<source ids or ->   a category ("-" = no free list yet)
 #
 # Sources:  hg_*  HaGeZi  https://github.com/hagezi/dns-blocklists (GPL-3.0)
@@ -12,6 +13,12 @@
 #           ut1_* Université Toulouse 1 blacklists https://dsi.ut-capitole.fr/blacklists (CC BY-SA 4.0),
 #                 GitHub mirror https://github.com/olbat/ut1-blacklists
 # Sizes in labels are entry counts as of Oct 2026. Lists shared by several categories are downloaded once.
+
+# HaGeZi's official mirrors, tried in this order: https://github.com/hagezi/dns-blocklists#mirrors
+M|https://raw.githubusercontent.com/hagezi/dns-blocklists/main/|https://hagezi-mirror.dnsbunker.org/|DNSBunker
+M|https://raw.githubusercontent.com/hagezi/dns-blocklists/main/|https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/|GitLab
+M|https://raw.githubusercontent.com/hagezi/nrd/main/|https://hagezi-mirror.dnsbunker.org/|DNSBunker
+M|https://raw.githubusercontent.com/hagezi/nrd/main/|https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/|GitLab
 
 S|hg_light|https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt|HaGeZi Light
 S|hg_multi|https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/multi-onlydomains.txt|HaGeZi Multi Normal

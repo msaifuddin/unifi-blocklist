@@ -1,5 +1,6 @@
 blocklist.conf
 categories.enabled
+email.enabled
 custom-block.list
 state/
 .DS_Store

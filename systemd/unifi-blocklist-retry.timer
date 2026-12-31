@@ -1,0 +1,10 @@
+[Unit]
+Description=Retry failed blocklist downloads every hour
+
+[Timer]
+OnBootSec=20m
+OnUnitActiveSec=1h
+RandomizedDelaySec=5m
+
+[Install]
+WantedBy=timers.target
